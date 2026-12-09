@@ -1,0 +1,385 @@
+"""Streamlit dashboard for simulating, scoring, and monitoring Euskadi traffic incidences."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+import pandas as pd
+import plotly.express as px
+import requests
+import streamlit as st
+from sqlalchemy import create_engine, text
+
+from traffic_mlops.config import get_settings
+from traffic_mlops.features.preprocessing import (
+    clean_coordinates,
+    normalize_province,
+    normalize_road,
+)
+from traffic_mlops.ingestion.api_client import EuskadiTrafficClient
+
+st.set_page_config(
+    page_title="Euskadi Traffic MLOps",
+    page_icon="🚦",
+    layout="wide",
+)
+
+settings = get_settings()
+API_URL = settings.api_base_url.rstrip("/")
+
+PROVINCE_COORDS: dict[str, tuple[float, float]] = {
+    "BIZKAIA": (43.2630, -2.9350),
+    "GIPUZKOA": (43.3183, -1.9812),
+    "ARABA": (42.8467, -2.6716),
+}
+
+SEVERITY_COLORS = {
+    "BAJA": "#2ecc71",
+    "MEDIA": "#f39c12",
+    "ALTA": "#e74c3c",
+}
+
+
+def fetch_api_json(path: str, method: str = "GET", payload: Any = None) -> tuple[bool, Any]:
+    url = f"{API_URL}{path}"
+    try:
+        if method == "POST":
+            resp = requests.post(url, json=payload, timeout=20)
+        else:
+            resp = requests.get(url, timeout=10)
+        if resp.ok:
+            return True, resp.json()
+        return False, resp.json().get("detail", resp.text)
+    except Exception as exc:
+        return False, str(exc)
+
+
+@st.cache_resource
+def get_db_engine():
+    return create_engine(settings.dw_sqlalchemy_url, pool_pre_ping=True)
+
+
+# ==============================================================================
+# Sidebar: Serving status & MLOps Platform Links
+# ==============================================================================
+with st.sidebar:
+    st.title("🚦 Euskadi Traffic MLOps")
+    st.caption(
+        "Open Data Euskadi · scikit-learn · MLflow · Airflow · FastAPI · Evidently · Grafana"
+    )
+
+    ok_health, health_data = fetch_api_json("/health")
+    if ok_health:
+        if health_data.get("model_loaded"):
+            version = health_data.get("model_version")
+            alias = health_data.get("model_alias")
+            st.success(f"API activa · Modelo v{version} (@{alias})")
+        else:
+            st.warning("API activa, pero aún no hay modelo @champion registrado en MLflow.")
+    else:
+        st.error(f"FastAPI no disponible: {health_data}")
+
+    if st.button("🔄 Recargar modelo @champion", use_container_width=True):
+        ok_reload, reload_resp = fetch_api_json("/reload-model", method="POST")
+        if ok_reload:
+            st.success(f"Recargado v{reload_resp.get('model_version')}")
+            st.rerun()
+        else:
+            st.error(f"Error al recargar: {reload_resp}")
+
+    ok_info, model_info = fetch_api_json("/model-info")
+    if ok_info and model_info.get("model_loaded"):
+        metrics = model_info.get("metrics") or {}
+        if metrics:
+            st.subheader("Métricas del Champion")
+            cols = st.columns(2)
+            cols[0].metric("F1 Macro", f"{metrics.get('f1_macro', 0.0):.3f}")
+            cols[1].metric("Bal. Acc.", f"{metrics.get('balanced_accuracy', 0.0):.3f}")
+
+    st.divider()
+    st.subheader("Herramientas del Stack")
+    st.markdown(
+        """
+        - [FastAPI Swagger](http://localhost:8000/docs)
+        - [MLflow Tracking & Registry](http://localhost:5000)
+        - [Apache Airflow UI](http://localhost:8080)
+        - [MinIO Console (Data Lake)](http://localhost:9001)
+        - [Grafana (Monitorización)](http://localhost:3000)
+        """
+    )
+
+# ==============================================================================
+# Main Tabs
+# ==============================================================================
+st.header("Predicción de Severidad de Incidencias de Tráfico en Euskadi")
+
+tab_sim, tab_live, tab_obs = st.tabs(
+    ["🎯 Simulador de Incidencia", "🗺️ Tráfico en Tiempo Real", "📊 Resumen MLOps & Drift"]
+)
+
+with tab_sim:
+    st.subheader("Introduce los datos de una incidencia para predecir su severidad")
+    with st.form("predict_form"):
+        c1, c2, c3 = st.columns(3)
+        province = c1.selectbox("Provincia", ["BIZKAIA", "GIPUZKOA", "ARABA"])
+        incidence_type = c2.selectbox(
+            "Tipo de incidencia",
+            [
+                "Accidente",
+                "Obras",
+                "Seguridad vial",
+                "Retención",
+                "Meteorológica",
+                "Otras incidencias",
+            ],
+        )
+        cause = c3.selectbox(
+            "Causa",
+            [
+                "Alcance",
+                "Obras",
+                "Avería",
+                "Caída de objetos",
+                "Obstáculo en calzada",
+                "Circulación intensa",
+                "Nieve / Hielo",
+                "Lluvia / Granizo",
+                "Otros",
+            ],
+        )
+
+        c4, c5, c6 = st.columns(3)
+        road = c4.text_input("Carretera", value="A-8")
+        city_town = c5.text_input("Municipio", value="Bilbao")
+        direction = c6.text_input("Sentido", value="Irun")
+
+        default_lat, default_lon = PROVINCE_COORDS[province]
+        c7, c8, c9, c10 = st.columns(4)
+        pk_start = c7.number_input(
+            "PK Inicio", min_value=0.0, max_value=500.0, value=115.0, step=0.5
+        )
+        pk_end = c8.number_input("PK Fin", min_value=0.0, max_value=500.0, value=116.5, step=0.5)
+        latitude = c9.number_input("Latitud", value=default_lat, format="%.5f")
+        longitude = c10.number_input("Longitud", value=default_lon, format="%.5f")
+
+        now = datetime.now()
+        c11, c12, c13 = st.columns(3)
+        hour = c11.slider("Hora del día", 0, 23, now.hour)
+        day_of_week = c12.selectbox(
+            "Día de la semana",
+            options=list(range(7)),
+            index=now.weekday(),
+            format_func=lambda d: [
+                "Lunes",
+                "Martes",
+                "Miércoles",
+                "Jueves",
+                "Viernes",
+                "Sábado",
+                "Domingo",
+            ][d],
+        )
+        month = c13.slider("Mes", 1, 12, now.month)
+
+        submitted = st.form_submit_button(
+            "Predecir severidad", type="primary", use_container_width=True
+        )
+
+    if submitted:
+        payload = {
+            "incidence_type": incidence_type,
+            "cause": cause,
+            "province": province,
+            "road": road,
+            "city_town": city_town,
+            "direction": direction,
+            "latitude": latitude,
+            "longitude": longitude,
+            "pk_start": pk_start,
+            "pk_end": pk_end,
+            "hour": hour,
+            "day_of_week": day_of_week,
+            "month": month,
+            "request_source": "streamlit_simulator",
+        }
+        ok_pred, pred_resp = fetch_api_json("/predict", method="POST", payload=payload)
+        if not ok_pred:
+            st.error(f"Error en la predicción: {pred_resp}")
+        else:
+            sev = pred_resp["predicted_severity"]
+            col_a, col_b, col_c = st.columns(3)
+            col_a.metric("Severidad predicha", sev)
+            col_b.metric("Confianza", f"{pred_resp['confidence'] * 100:.1f}%")
+            col_c.metric("Latencia API", f"{pred_resp['latency_ms']:.1f} ms")
+
+            probs = pred_resp.get("probabilities", {})
+            if probs:
+                prob_df = pd.DataFrame(
+                    {"Severidad": list(probs.keys()), "Probabilidad": list(probs.values())}
+                )
+                fig = px.bar(
+                    prob_df,
+                    x="Probabilidad",
+                    y="Severidad",
+                    orientation="h",
+                    color="Severidad",
+                    color_discrete_map=SEVERITY_COLORS,
+                    range_x=[0, 1],
+                    title="Probabilidad estimada por clase",
+                )
+                st.plotly_chart(fig, use_container_width=True)
+
+with tab_live:
+    st.subheader("Incidencias actuales en Open Data Euskadi puntuadas con el modelo en producción")
+    max_pages = st.slider("Páginas a consultar de la API oficial (20 incidencias/página)", 1, 5, 2)
+    if st.button("Consultar y puntuar incidencias en tiempo real", type="primary"):
+        with st.spinner("Consultando Open Data Euskadi y llamando a FastAPI /predict/batch..."):
+            try:
+                client = EuskadiTrafficClient()
+                live_items = client.fetch_current_incidences(max_pages=max_pages)
+            except Exception as exc:
+                st.error(f"Error consultando Open Data Euskadi: {exc}")
+                live_items = []
+
+            if live_items:
+                batch_payload: list[dict[str, Any]] = []
+                display_rows: list[dict[str, Any]] = []
+                for item in live_items:
+                    lat, lon = clean_coordinates(item.get("latitude"), item.get("longitude"))
+                    prov = normalize_province(item.get("province"))
+                    road_val = normalize_road(item.get("road"))
+                    entry = {
+                        "incidence_type": str(item.get("incidenceType") or "Otras incidencias"),
+                        "cause": str(item.get("cause") or "Desconocida"),
+                        "province": prov,
+                        "road": road_val,
+                        "city_town": item.get("cityTown"),
+                        "direction": item.get("direction") or "DESCONOCIDO",
+                        "latitude": None if pd.isna(lat) else lat,
+                        "longitude": None if pd.isna(lon) else lon,
+                        "pk_start": float(item["pkStart"]) if item.get("pkStart") else None,
+                        "pk_end": float(item["pkEnd"]) if item.get("pkEnd") else None,
+                        "start_date": item.get("startDate"),
+                        "request_source": "streamlit_live",
+                    }
+                    batch_payload.append(entry)
+                    display_rows.append(
+                        {
+                            "id": item.get("incidenceId"),
+                            "fecha": item.get("startDate"),
+                            "provincia": prov,
+                            "carretera": road_val,
+                            "municipio": item.get("cityTown"),
+                            "tipo": entry["incidence_type"],
+                            "causa": entry["cause"],
+                            "nivel_oficial": item.get("incidenceLevel") or "Sin nivel",
+                            "lat": None if pd.isna(lat) else lat,
+                            "lon": None if pd.isna(lon) else lon,
+                        }
+                    )
+
+                ok_batch, batch_resp = fetch_api_json(
+                    "/predict/batch",
+                    method="POST",
+                    payload={"incidences": batch_payload},
+                )
+                live_df = pd.DataFrame(display_rows)
+                if ok_batch:
+                    preds = batch_resp["predictions"]
+                    live_df["severidad_predicha"] = [p["predicted_severity"] for p in preds]
+                    live_df["confianza"] = [round(p["confidence"], 3) for p in preds]
+                    count = batch_resp["count"]
+                    total_ms = batch_resp["total_latency_ms"]
+                    st.success(f"Evaluadas {count} incidencias en {total_ms:.1f} ms.")
+
+                    geo_df = live_df.dropna(subset=["lat", "lon"])
+                    if not geo_df.empty:
+                        fig_map = px.scatter_mapbox(
+                            geo_df,
+                            lat="lat",
+                            lon="lon",
+                            color="severidad_predicha",
+                            color_discrete_map=SEVERITY_COLORS,
+                            hover_name="carretera",
+                            hover_data=["provincia", "tipo", "causa", "nivel_oficial", "confianza"],
+                            zoom=8.2,
+                            center={"lat": 43.05, "lon": -2.65},
+                            mapbox_style="open-street-map",
+                            height=460,
+                            title="Mapa de incidencias activas en Euskadi",
+                        )
+                        st.plotly_chart(fig_map, use_container_width=True)
+                else:
+                    st.warning(f"No se pudieron puntuar contra FastAPI: {batch_resp}")
+
+                st.dataframe(live_df, use_container_width=True, hide_index=True)
+
+with tab_obs:
+    st.subheader("Estado reciente del Data Warehouse, Predicciones y Drift (Evidently)")
+    try:
+        engine = get_db_engine()
+        with engine.connect() as conn:
+            dw_count = (
+                conn.execute(text("SELECT COUNT(*) FROM dw.traffic_incidences")).scalar() or 0
+            )
+            pred_count = (
+                conn.execute(text("SELECT COUNT(*) FROM monitoring.prediction_logs")).scalar() or 0
+            )
+            avg_lat = (
+                conn.execute(
+                    text("SELECT COALESCE(AVG(latency_ms), 0) FROM monitoring.prediction_logs")
+                ).scalar()
+                or 0.0
+            )
+            drift_res = conn.execute(
+                text(
+                    """
+                    SELECT run_at, reference_window, current_window, dataset_drift,
+                           drift_share, n_drifted_columns, n_total_columns, report_s3_uri
+                    FROM monitoring.drift_metrics
+                    ORDER BY run_at DESC
+                    LIMIT 10
+                    """
+                )
+            )
+            drift_df = pd.DataFrame([dict(r) for r in drift_res.mappings().all()])
+            preds_res = conn.execute(
+                text(
+                    """
+                    SELECT predicted_at, model_version, predicted_class, predicted_proba,
+                           latency_ms, province, road, incidence_type, request_source
+                    FROM monitoring.prediction_logs
+                    ORDER BY predicted_at DESC
+                    LIMIT 20
+                    """
+                )
+            )
+            recent_preds = pd.DataFrame([dict(r) for r in preds_res.mappings().all()])
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Incidencias en DW", f"{dw_count:,}")
+        k2.metric("Predicciones registradas", f"{pred_count:,}")
+        k3.metric("Latencia media API", f"{avg_lat:.1f} ms")
+        latest_drift = (
+            f"{drift_df.iloc[0]['drift_share'] * 100:.1f}%"
+            if not drift_df.empty
+            else "Sin ejecuciones"
+        )
+        k4.metric("Último Drift Share", latest_drift)
+
+        st.markdown("#### Últimos análisis de Drift (Evidently)")
+        if not drift_df.empty:
+            st.dataframe(drift_df, use_container_width=True, hide_index=True)
+        else:
+            st.info(
+                "Ejecuta el DAG `03_monitor_data_drift` en Airflow para generar el primer reporte."
+            )
+
+        st.markdown("#### Últimas predicciones servidas por FastAPI")
+        if not recent_preds.empty:
+            st.dataframe(recent_preds, use_container_width=True, hide_index=True)
+        else:
+            st.info("Aún no se han registrado predicciones.")
+    except Exception as exc:
+        st.warning(f"No se pudo consultar PostgreSQL: {exc}")

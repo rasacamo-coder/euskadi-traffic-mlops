@@ -1,0 +1,15 @@
+.venv/
+venv/
+.git/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.pyc
+*.egg-info/
+.coverage
+htmlcov/
+data/
+mlruns/
+artifacts/
+airflow/logs/
+.env
