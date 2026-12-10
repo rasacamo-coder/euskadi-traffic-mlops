@@ -79,7 +79,18 @@ jobs:
 
       - name: Run container and verify /health endpoint
         run: |
-          docker run -d --name api-smoke -p 8000:8000 euskadi-traffic-api:smoke
-          sleep 5
-          curl -sf http://localhost:8000/health | grep '"status":"ok"'
-          docker rm -f api-smoke
+          docker run -d --name api-smoke -p 8000:8000 \
+            -e MLFLOW_HTTP_REQUEST_MAX_RETRIES=1 \
+            -e MLFLOW_HTTP_REQUEST_TIMEOUT=2 \
+            euskadi-traffic-api:smoke
+          trap 'docker rm -f api-smoke || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8000/health | grep -q '"status":"ok"'; then
+              echo "FastAPI /health check passed on attempt $i"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "FastAPI /health check failed. Container logs:"
+          docker logs api-smoke
+          exit 1
