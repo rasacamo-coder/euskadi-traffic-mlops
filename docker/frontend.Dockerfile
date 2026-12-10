@@ -13,4 +13,4 @@ RUN pip install --no-cache-dir ".[frontend]"
 
 EXPOSE 8501
 
-CMD ["streamlit", "run", "src/traffic_mlops/frontend/app.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true"]
+CMD ["streamlit", "run", "src/traffic_mlops/frontend/app.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true", "--client.toolbarMode=minimal"]

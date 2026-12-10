@@ -268,6 +268,11 @@ services:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
       POSTGRES_DW_DB: ${POSTGRES_DW_DB:-traffic_dw}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-minioadmin}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-minioadmin}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+      MINIO_BUCKET_EVIDENTLY: ${MINIO_BUCKET_EVIDENTLY:-evidently-reports}
       EUSKADI_TRAFFIC_API_URL: ${EUSKADI_TRAFFIC_API_URL:-https://api.euskadi.eus/traffic/v1.0}
     ports:
       - "8501:8501"

@@ -5,10 +5,12 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+import boto3
 import pandas as pd
 import plotly.express as px
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 from sqlalchemy import create_engine, text
 
 from traffic_mlops.config import get_settings
@@ -60,6 +62,34 @@ def get_db_engine():
     return create_engine(settings.dw_sqlalchemy_url, pool_pre_ping=True)
 
 
+@st.cache_resource
+def get_s3_client():
+    return boto3.client(
+        "s3",
+        endpoint_url=settings.minio_endpoint,
+        aws_access_key_id=settings.aws_access_key_id,
+        aws_secret_access_key=settings.aws_secret_access_key,
+        region_name=settings.aws_default_region,
+    )
+
+
+def list_evidently_reports() -> list[str]:
+    """List available Evidently HTML report keys stored in MinIO (newest first)."""
+    s3 = get_s3_client()
+    resp = s3.list_objects_v2(Bucket=settings.minio_bucket_evidently)
+    items = resp.get("Contents") or []
+    html_items = [obj for obj in items if str(obj.get("Key", "")).endswith(".html")]
+    html_items.sort(key=lambda o: o.get("LastModified"), reverse=True)
+    return [str(obj["Key"]) for obj in html_items]
+
+
+def download_evidently_report(key: str) -> str:
+    """Download an Evidently HTML report from MinIO as a UTF-8 string."""
+    s3 = get_s3_client()
+    obj = s3.get_object(Bucket=settings.minio_bucket_evidently, Key=key)
+    return obj["Body"].read().decode("utf-8")
+
+
 # ==============================================================================
 # Sidebar: Serving status & MLOps Platform Links
 # ==============================================================================
@@ -80,7 +110,7 @@ with st.sidebar:
     else:
         st.error(f"FastAPI no disponible: {health_data}")
 
-    if st.button("🔄 Recargar modelo @champion", use_container_width=True):
+    if st.button("🔄 Recargar modelo @champion", width="stretch"):
         ok_reload, reload_resp = fetch_api_json("/reload-model", method="POST")
         if ok_reload:
             st.success(f"Recargado v{reload_resp.get('model_version')}")
@@ -105,7 +135,7 @@ with st.sidebar:
         - [MLflow Tracking & Registry](http://localhost:5000)
         - [Apache Airflow UI](http://localhost:8080)
         - [MinIO Console (Data Lake)](http://localhost:9001)
-        - [Grafana (Monitorización)](http://localhost:3000)
+        - [Grafana (Monitorización)](http://localhost:3000/d/euskadi-traffic-mlops)
         """
     )
 
@@ -182,9 +212,7 @@ with tab_sim:
         )
         month = c13.slider("Mes", 1, 12, now.month)
 
-        submitted = st.form_submit_button(
-            "Predecir severidad", type="primary", use_container_width=True
-        )
+        submitted = st.form_submit_button("Predecir severidad", type="primary", width="stretch")
 
     if submitted:
         payload = {
@@ -228,7 +256,7 @@ with tab_sim:
                     range_x=[0, 1],
                     title="Probabilidad estimada por clase",
                 )
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(fig, width="stretch")
 
 with tab_live:
     st.subheader("Incidencias actuales en Open Data Euskadi puntuadas con el modelo en producción")
@@ -295,25 +323,36 @@ with tab_live:
 
                     geo_df = live_df.dropna(subset=["lat", "lon"])
                     if not geo_df.empty:
-                        fig_map = px.scatter_mapbox(
+                        fig_map = px.scatter_map(
                             geo_df,
                             lat="lat",
                             lon="lon",
                             color="severidad_predicha",
                             color_discrete_map=SEVERITY_COLORS,
                             hover_name="carretera",
-                            hover_data=["provincia", "tipo", "causa", "nivel_oficial", "confianza"],
+                            hover_data=[
+                                "provincia",
+                                "municipio",
+                                "tipo",
+                                "causa",
+                                "nivel_oficial",
+                                "confianza",
+                            ],
                             zoom=8.2,
                             center={"lat": 43.05, "lon": -2.65},
-                            mapbox_style="open-street-map",
-                            height=460,
+                            map_style="open-street-map",
+                            height=480,
                             title="Mapa de incidencias activas en Euskadi",
                         )
-                        st.plotly_chart(fig_map, use_container_width=True)
+                        fig_map.update_traces(marker={"size": 12})
+                        fig_map.update_layout(margin={"r": 0, "t": 40, "l": 0, "b": 0})
+                        st.plotly_chart(fig_map, width="stretch")
+                    else:
+                        st.info("Las incidencias consultadas no tienen coordenadas GPS válidas.")
                 else:
                     st.warning(f"No se pudieron puntuar contra FastAPI: {batch_resp}")
 
-                st.dataframe(live_df, use_container_width=True, hide_index=True)
+                st.dataframe(live_df, width="stretch", hide_index=True)
 
 with tab_obs:
     st.subheader("Estado reciente del Data Warehouse, Predicciones y Drift (Evidently)")
@@ -370,15 +409,39 @@ with tab_obs:
 
         st.markdown("#### Últimos análisis de Drift (Evidently)")
         if not drift_df.empty:
-            st.dataframe(drift_df, use_container_width=True, hide_index=True)
+            st.dataframe(drift_df, width="stretch", hide_index=True)
         else:
             st.info(
                 "Ejecuta el DAG `03_monitor_data_drift` en Airflow para generar el primer reporte."
             )
 
+        st.markdown("#### Reportes HTML interactivos de Evidently (desde MinIO)")
+        try:
+            report_keys = list_evidently_reports()
+            if report_keys:
+                selected_report = st.selectbox("Selecciona un reporte de Evidently", report_keys)
+                html_content = download_evidently_report(selected_report)
+                col_dl, col_view = st.columns([1, 3])
+                col_dl.download_button(
+                    label="⬇️ Descargar HTML",
+                    data=html_content,
+                    file_name=selected_report,
+                    mime="text/html",
+                    width="stretch",
+                )
+                show_inline = col_view.checkbox(
+                    "Mostrar reporte interactivo aquí debajo", value=True
+                )
+                if show_inline:
+                    components.html(html_content, height=850, scrolling=True)
+            else:
+                st.info("No hay reportes HTML aún en el bucket `evidently-reports` de MinIO.")
+        except Exception as minio_exc:
+            st.warning(f"No se pudieron cargar los reportes HTML desde MinIO: {minio_exc}")
+
         st.markdown("#### Últimas predicciones servidas por FastAPI")
         if not recent_preds.empty:
-            st.dataframe(recent_preds, use_container_width=True, hide_index=True)
+            st.dataframe(recent_preds, width="stretch", hide_index=True)
         else:
             st.info("Aún no se han registrado predicciones.")
     except Exception as exc:
