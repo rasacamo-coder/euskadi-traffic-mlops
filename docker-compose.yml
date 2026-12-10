@@ -274,8 +274,11 @@ services:
       AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
       MINIO_BUCKET_EVIDENTLY: ${MINIO_BUCKET_EVIDENTLY:-evidently-reports}
       EUSKADI_TRAFFIC_API_URL: ${EUSKADI_TRAFFIC_API_URL:-https://api.euskadi.eus/traffic/v1.0}
+      PYTHONPATH: /app/src
     ports:
       - "8501:8501"
+    volumes:
+      - ./src:/app/src:ro
     networks:
       - mlops-net
 

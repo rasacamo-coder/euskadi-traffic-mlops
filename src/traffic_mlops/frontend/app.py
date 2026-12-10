@@ -18,6 +18,7 @@ from traffic_mlops.features.preprocessing import (
     clean_coordinates,
     normalize_province,
     normalize_road,
+    normalize_severity_level,
 )
 from traffic_mlops.ingestion.api_client import EuskadiTrafficClient
 
@@ -41,6 +42,8 @@ SEVERITY_COLORS = {
     "MEDIA": "#f39c12",
     "ALTA": "#e74c3c",
 }
+
+ROUTINE_TYPES = {"Puertos de montaña", "Vialidad invernal tramos"}
 
 
 def fetch_api_json(path: str, method: str = "GET", payload: Any = None) -> tuple[bool, Any]:
@@ -260,7 +263,7 @@ with tab_sim:
 
 with tab_live:
     st.subheader("Incidencias actuales en Open Data Euskadi puntuadas con el modelo en producción")
-    max_pages = st.slider("Páginas a consultar de la API oficial (20 incidencias/página)", 1, 5, 2)
+    max_pages = st.slider("Páginas a consultar de la API oficial (20 incidencias/página)", 1, 10, 5)
     if st.button("Consultar y puntuar incidencias en tiempo real", type="primary"):
         with st.spinner("Consultando Open Data Euskadi y llamando a FastAPI /predict/batch..."):
             try:
@@ -277,6 +280,8 @@ with tab_live:
                     lat, lon = clean_coordinates(item.get("latitude"), item.get("longitude"))
                     prov = normalize_province(item.get("province"))
                     road_val = normalize_road(item.get("road"))
+                    raw_level = item.get("incidenceLevel")
+                    official_sev = normalize_severity_level(raw_level)
                     entry = {
                         "incidence_type": str(item.get("incidenceType") or "Otras incidencias"),
                         "cause": str(item.get("cause") or "Desconocida"),
@@ -301,7 +306,8 @@ with tab_live:
                             "municipio": item.get("cityTown"),
                             "tipo": entry["incidence_type"],
                             "causa": entry["cause"],
-                            "nivel_oficial": item.get("incidenceLevel") or "Sin nivel",
+                            "nivel_oficial": raw_level or "Sin nivel",
+                            "severidad_oficial": official_sev or "Sin etiqueta",
                             "lat": None if pd.isna(lat) else lat,
                             "lon": None if pd.isna(lon) else lon,
                         }
@@ -317,42 +323,119 @@ with tab_live:
                     preds = batch_resp["predictions"]
                     live_df["severidad_predicha"] = [p["predicted_severity"] for p in preds]
                     live_df["confianza"] = [round(p["confidence"], 3) for p in preds]
-                    count = batch_resp["count"]
-                    total_ms = batch_resp["total_latency_ms"]
-                    st.success(f"Evaluadas {count} incidencias en {total_ms:.1f} ms.")
-
-                    geo_df = live_df.dropna(subset=["lat", "lon"])
-                    if not geo_df.empty:
-                        fig_map = px.scatter_map(
-                            geo_df,
-                            lat="lat",
-                            lon="lon",
-                            color="severidad_predicha",
-                            color_discrete_map=SEVERITY_COLORS,
-                            hover_name="carretera",
-                            hover_data=[
-                                "provincia",
-                                "municipio",
-                                "tipo",
-                                "causa",
-                                "nivel_oficial",
-                                "confianza",
-                            ],
-                            zoom=8.2,
-                            center={"lat": 43.05, "lon": -2.65},
-                            map_style="open-street-map",
-                            height=480,
-                            title="Mapa de incidencias activas en Euskadi",
-                        )
-                        fig_map.update_traces(marker={"size": 12})
-                        fig_map.update_layout(margin={"r": 0, "t": 40, "l": 0, "b": 0})
-                        st.plotly_chart(fig_map, width="stretch")
-                    else:
-                        st.info("Las incidencias consultadas no tienen coordenadas GPS válidas.")
+                    live_df["coincide"] = live_df.apply(
+                        lambda r: (
+                            "— Sin etiqueta"
+                            if r["severidad_oficial"] == "Sin etiqueta"
+                            else (
+                                "✅ Acierto"
+                                if r["severidad_oficial"] == r["severidad_predicha"]
+                                else "❌ Discrepancia"
+                            )
+                        ),
+                        axis=1,
+                    )
+                    st.session_state["live_df"] = live_df
+                    st.session_state["live_summary"] = (
+                        f"Evaluadas {batch_resp['count']} incidencias "
+                        f"en {batch_resp['total_latency_ms']:.1f} ms."
+                    )
                 else:
                     st.warning(f"No se pudieron puntuar contra FastAPI: {batch_resp}")
+                    st.session_state["live_df"] = live_df
+                    st.session_state["live_summary"] = None
 
-                st.dataframe(live_df, width="stretch", hide_index=True)
+    if "live_df" in st.session_state:
+        if st.session_state.get("live_summary"):
+            st.success(st.session_state["live_summary"])
+
+        f_col1, f_col2 = st.columns(2)
+        hide_routine = f_col1.checkbox(
+            "Ocultar avisos rutinarios (Puertos de montaña y Vialidad invernal)",
+            value=True,
+        )
+        only_labeled = f_col2.checkbox(
+            "Mostrar solo registros con nivel oficial (Oficial vs Predicho)",
+            value=False,
+        )
+
+        filtered_df = st.session_state["live_df"].copy()
+        if hide_routine:
+            filtered_df = filtered_df[~filtered_df["tipo"].isin(ROUTINE_TYPES)]
+
+        labeled_df = filtered_df[filtered_df["severidad_oficial"] != "Sin etiqueta"]
+        if only_labeled:
+            filtered_df = labeled_df
+
+        if "coincide" in filtered_df.columns:
+            n_total = len(filtered_df)
+            n_labeled = len(labeled_df)
+            n_hits = int((labeled_df["coincide"] == "✅ Acierto").sum())
+            hit_rate = f"{(n_hits / n_labeled) * 100:.1f}%" if n_labeled > 0 else "N/A"
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Incidencias visibles", n_total)
+            m2.metric("Con nivel oficial", n_labeled)
+            m3.metric("Aciertos exactos", n_hits)
+            m4.metric("Acierto en vivo", hit_rate)
+
+        geo_df = filtered_df.dropna(subset=["lat", "lon"])
+        if not geo_df.empty and "severidad_predicha" in geo_df.columns:
+            fig_map = px.scatter_map(
+                geo_df,
+                lat="lat",
+                lon="lon",
+                color="severidad_predicha",
+                color_discrete_map=SEVERITY_COLORS,
+                hover_name="carretera",
+                hover_data=[
+                    "provincia",
+                    "municipio",
+                    "tipo",
+                    "causa",
+                    "nivel_oficial",
+                    "severidad_oficial",
+                    "coincide",
+                    "confianza",
+                ],
+                zoom=8.2,
+                center={"lat": 43.05, "lon": -2.65},
+                map_style="open-street-map",
+                height=480,
+                title="Mapa de incidencias activas en Euskadi",
+            )
+            fig_map.update_traces(marker={"size": 12})
+            fig_map.update_layout(margin={"r": 0, "t": 40, "l": 0, "b": 0})
+            st.plotly_chart(fig_map, width="stretch")
+        else:
+            st.info(
+                "No hay incidencias con coordenadas GPS válidas para los filtros seleccionados."
+            )
+
+        display_cols = [
+            c
+            for c in [
+                "fecha",
+                "provincia",
+                "carretera",
+                "municipio",
+                "tipo",
+                "causa",
+                "nivel_oficial",
+                "severidad_oficial",
+                "severidad_predicha",
+                "coincide",
+                "confianza",
+            ]
+            if c in filtered_df.columns
+        ]
+
+        st.markdown("#### Listado filtrado")
+        st.dataframe(filtered_df[display_cols], width="stretch", hide_index=True)
+
+        if not only_labeled and not labeled_df.empty and "coincide" in labeled_df.columns:
+            st.markdown("#### 🔍 Comparativa directa: Nivel Oficial vs Predicho")
+            st.dataframe(labeled_df[display_cols], width="stretch", hide_index=True)
 
 with tab_obs:
     st.subheader("Estado reciente del Data Warehouse, Predicciones y Drift (Evidently)")
