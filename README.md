@@ -67,7 +67,7 @@ flowchart LR
 | **Entrenamiento** | `scikit-learn` + `Pillow`/`SciPy`/`pyproj` | — | Pipelines (`ColumnTransformer` + `LogisticRegression`, `RandomForest`, `HistGradientBoosting`) con **Walk-Forward CV** y features multimodales |
 | **Model Tracking** | MLflow Tracking & Model Registry | `5000` | Comparativa de experimentos, versionado en MinIO y promoción automática de `@champion` |
 | **Serving** | FastAPI + Uvicorn | `8000` | API REST (`/health`, `/model-info`, `/predict`, `/predict/batch`, `/reload-model`, `/cameras/nearest`) + Feature Store online |
-| **Frontend** | Streamlit + Plotly | `8501` | Simulador con contexto clima/flujo, mapa de Euskadi, **visor de cámara cercana + CV en CPU** y reportes Evidently |
+| **Frontend** | Streamlit + Plotly | `8501` | Simulador con contexto clima/flujo, mapa de Euskadi, **pestaña de cámaras en directo con el análisis de visión paso a paso** y reportes Evidently |
 | **Monitorización** | Evidently + Grafana | `3000` | Detección estadística de *Data Drift* (K-S, Chi-cuadrado) y dashboard aprovisionado como código |
 | **CI/CD** | GitHub Actions | — | `ci.yml` (`ruff`, `pytest`, `docker compose config`, build) y `cd.yml` (publicación en GHCR + smoke test) |
 
@@ -116,7 +116,29 @@ Al ingerir **1 año completo (`~79.000` registros / `19.279` incidencias etiquet
 - **45 días (`v5`, HistGradientBoosting — `@champion`):** equilibrio óptimo entre volumen (`2.724` incidencias) y actualidad estacional → **`65.8%`** en el corte diario no visto y **`59.0%`** en vivo (+12 pp sobre `v2`).
 - **365 días (`v6`, RandomForest):** mejor `ROC-AUC` anual (`0.740`), pero degradado en invierno por **concept drift estacional** (`55.3%` diario / `39.8%` en vivo) — bloqueado automáticamente por la Regla 2 del *Quality Gate*.
 
-Por ello, el Data Warehouse conserva todo el histórico anual para monitorización y análisis de drift, mientras que el DAG de reentrenamiento utiliza por defecto una **ventana deslizante de 60 días (`lookback_days=60`)**.
+Por ello, el Data Warehouse conserva todo el histórico anual para monitorización y análisis de drift, mientras que el DAG de reentrenamiento utiliza por defecto una **ventana deslizante de 45 días (`lookback_days=45`)**, que también ganó a la de 60 días en la comparativa A/B descrita abajo.
+
+---
+
+## Estado del Enriquecimiento Multimodal v2 (en lenguaje claro)
+
+| Fuente nueva | ¿Ayuda ya al modelo? | Motivo |
+| :--- | :---: | :--- |
+| 🌦️ **Clima** (Open-Meteo: temperatura, lluvia, rachas) | **Sí, ligeramente** | Tiene histórico completo (99 % de cobertura). La temperatura es la 3.ª variable más influyente del modelo. |
+| 🚦 **Aforos de tráfico** (`/meters` + `/flows`) | Todavía no | Se guardan cada hora desde la puesta en marcha; aún no hay histórico suficiente. |
+| 📷 **Cámaras** (`/cameras` + visión en CPU) | Todavía no | La API solo ofrece la foto actual, no un archivo de fotos pasadas. Solo las 60 cámaras de Bizkaimove sirven imagen real hoy. |
+
+**Comparativa A/B justa** (mismos días, mismas incidencias; `cv_f1` = F1-macro medio en Walk-Forward CV de 4 cortes):
+
+| Ventana | Algoritmo | Solo ficha de la incidencia | Ficha + clima | Diferencia |
+| :---: | :--- | :---: | :---: | :---: |
+| 45 días | HistGradientBoosting | 0.5296 | **0.5482** | +0.0186 |
+| 45 días | RandomForest | 0.5603 | **0.5678** | +0.0075 |
+| 60 días | HistGradientBoosting | 0.4924 | **0.5017** | +0.0093 |
+| 60 días | RandomForest | 0.5091 | **0.5207** | +0.0116 |
+
+### ¿Qué hace (y qué no) el módulo de visión?
+[`camera_cv.py`](src/traffic_mlops/vision/camera_cv.py) descarga la foto actual de una cámara, ignora el cielo (35 % superior) y calcula con filtros clásicos (Sobel y Laplaciano) cinco medidas: **luminosidad, contraste, densidad de bordes, visibilidad y actividad en la calzada**. Tarda ~10 ms en CPU. **No reconoce ni cuenta vehículos y no se entrena**: es una medición fija cuyos números se guardan como variables para el modelo de severidad. La pestaña **📷 Cámaras en Directo** de Streamlit muestra el proceso paso a paso (foto real → zona analizada → contornos detectados).
 
 ---
 
@@ -158,7 +180,7 @@ Por ello, el Data Warehouse conserva todo el histórico anual para monitorizaci�
      {"backfill_days": 60, "max_pages_per_day": 12, "workers": 4}
      ```
 2. **Entrenamiento, Tracking y Registro (Airflow → `scikit-learn` → MLflow + MinIO):**
-   - Lanza `02_train_and_register_model` (usa `lookback_days=60` por defecto).
+   - Lanza `02_train_and_register_model` (usa `lookback_days=45` por defecto).
    - Compara `logistic_regression`, `random_forest` y `hist_gradient_boosting` con Walk-Forward CV, aplica la política de 3 reglas, promociona el `@champion` en MLflow y recarga FastAPI vía `/reload-model`.
 3. **Serving e Inferencia (FastAPI + Streamlit):**
    - Abre Streamlit (`http://localhost:8501`) para usar el **Simulador**, puntuar **Tráfico en Tiempo Real** en el mapa o inspeccionar los **reportes HTML de Evidently** desde MinIO.

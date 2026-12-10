@@ -22,7 +22,12 @@ from traffic_mlops.features.preprocessing import (
 )
 from traffic_mlops.ingestion.api_client import EuskadiTrafficClient
 from traffic_mlops.ingestion.enrichment_loader import EnrichmentLoader, normalize_camera_record
-from traffic_mlops.vision.camera_cv import extract_camera_cv_features, find_nearest_cameras
+from traffic_mlops.vision.camera_cv import (
+    describe_camera_features,
+    extract_camera_cv_features,
+    find_nearest_cameras,
+    render_camera_analysis,
+)
 
 st.set_page_config(
     page_title="Euskadi Traffic MLOps",
@@ -91,6 +96,42 @@ def get_cameras_catalog() -> pd.DataFrame:
         raw_cams = EuskadiTrafficClient().fetch_cameras(max_pages=25)
         cleaned = [normalize_camera_record(c) for c in raw_cams]
         return pd.DataFrame(cleaned).dropna(subset=["latitude", "longitude"])
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_camera_image(url: str) -> bytes | None:
+    """Download a live camera JPEG (cached 60 s). Returns None if the feed is not an image."""
+    try:
+        resp = requests.get(url, timeout=6)
+        resp.raise_for_status()
+        if "image/" not in str(resp.headers.get("Content-Type") or "").lower():
+            return None
+        return resp.content
+    except Exception:
+        return None
+
+
+def load_camera_history(camera_id: str) -> pd.DataFrame:
+    """Snapshots of this camera already stored by the Airflow DAG 04 (newest first)."""
+    try:
+        with get_db_engine().connect() as conn:
+            res = conn.execute(
+                text(
+                    """
+                    SELECT captured_at, cam_brightness_mean, cam_fog_visibility_score,
+                           cam_road_clutter_score
+                    FROM dw.camera_cv_features
+                    WHERE camera_id = :cid
+                    ORDER BY captured_at DESC
+                    LIMIT 48
+                    """
+                ),
+                {"cid": camera_id},
+            )
+            rows = res.mappings().all()
+        return pd.DataFrame([dict(r) for r in rows])
     except Exception:
         return pd.DataFrame()
 
@@ -166,6 +207,20 @@ with st.sidebar:
 # ==============================================================================
 st.header("Predicción de Severidad de Incidencias de Tráfico en Euskadi")
 
+with st.expander("📌 Estado del proyecto en una frase (léeme primero)", expanded=False):
+    st.markdown(
+        """
+        - **En producción** está el modelo que mejor ha validado en datos que nunca vio
+          (se ve en la barra lateral). Solo cambia si uno nuevo lo supera.
+        - **El clima** (temperatura, lluvia, viento) **ya ayuda**: en una comparación justa sobre
+          los mismos días mejora ligeramente las predicciones.
+        - **Las cámaras y los aforos** se están guardando cada hora, pero la API oficial no
+          ofrece su histórico, así que aún no hay datos suficientes para entrenar con ellos.
+          Mientras tanto puedes ver qué mide el módulo de visión en la pestaña
+          **📷 Cámaras en Directo**.
+        """
+    )
+
 with st.expander(
     "ℹ️ ¿Cómo se define la severidad BAJA / MEDIA / ALTA? (Criterio oficial de Trafikoa)"
 ):
@@ -193,8 +248,13 @@ with st.expander(
         """
     )
 
-tab_sim, tab_live, tab_obs = st.tabs(
-    ["🎯 Simulador de Incidencia", "🗺️ Tráfico en Tiempo Real", "📊 Resumen MLOps & Drift"]
+tab_sim, tab_live, tab_cams, tab_obs = st.tabs(
+    [
+        "🎯 Simulador de Incidencia",
+        "🗺️ Tráfico en Tiempo Real",
+        "📷 Cámaras en Directo",
+        "📊 Resumen MLOps & Drift",
+    ]
 )
 
 with tab_sim:
@@ -576,6 +636,150 @@ with tab_live:
                         st.warning(
                             f"Cámara localizada ({first_url}), pero sin imagen activa ahora."
                         )
+
+with tab_cams:
+    st.subheader("📷 Cámaras de tráfico en directo y qué «ve» el módulo de visión")
+    st.markdown(
+        """
+        **Qué hace este módulo:** descarga la foto actual de una cámara pública y mide la
+        imagen con fórmulas matemáticas sencillas (luz, nitidez y cantidad de contornos en la
+        carretera). Tarda unos 10 ms y no necesita GPU.
+
+        **Qué NO hace:** no reconoce ni cuenta coches, y no se entrena. Es una medición fija:
+        entra una foto y salen 5 números. Esos números se guardan cada hora (DAG 04 de Airflow)
+        para que el modelo de severidad pueda usarlos cuando haya suficiente historial.
+        """
+    )
+
+    cams_all = get_cameras_catalog()
+    if cams_all.empty:
+        st.warning("No se pudo cargar el catálogo de cámaras.")
+    else:
+        live_cams = cams_all[
+            (cams_all["source_id"].astype(str) == "2")
+            & cams_all["url_image"].fillna("").astype(str).str.startswith("http")
+        ].copy()
+        live_cams["etiqueta"] = (
+            live_cams["camera_name"].fillna(live_cams["camera_id"]).astype(str)
+            + " · "
+            + live_cams["road"].fillna("-").astype(str)
+        )
+        live_cams = live_cams.sort_values("etiqueta").reset_index(drop=True)
+        st.caption(
+            f"Se muestran las {len(live_cams)} cámaras de Bizkaimove (Diputación de Bizkaia), "
+            f"que son las que hoy sirven imágenes reales. Del resto de las {len(cams_all)} "
+            "cámaras del catálogo, los enlaces oficiales devuelven error o una imagen fija."
+        )
+
+        if live_cams.empty:
+            st.info("Ahora mismo no hay cámaras con imagen en directo.")
+        else:
+            map_col, pick_col = st.columns([3, 2])
+            with map_col:
+                fig_cams = px.scatter_map(
+                    live_cams,
+                    lat="latitude",
+                    lon="longitude",
+                    hover_name="etiqueta",
+                    zoom=9,
+                    center={
+                        "lat": float(live_cams["latitude"].mean()),
+                        "lon": float(live_cams["longitude"].mean()),
+                    },
+                    map_style="open-street-map",
+                    height=360,
+                )
+                fig_cams.update_traces(marker={"size": 11, "color": "#1f77b4"})
+                fig_cams.update_layout(margin={"r": 0, "t": 0, "l": 0, "b": 0})
+                st.plotly_chart(fig_cams, width="stretch")
+            with pick_col:
+                cam_idx = st.selectbox(
+                    "Elige una cámara",
+                    options=list(live_cams.index),
+                    format_func=lambda i: live_cams.loc[i, "etiqueta"],
+                )
+                cam_sel = live_cams.loc[cam_idx]
+                st.markdown(
+                    f"**Carretera:** {cam_sel.get('road') or '-'}  \n"
+                    f"**Punto kilométrico:** {cam_sel.get('kilometer') or '-'}  \n"
+                    f"**Provincia:** {cam_sel.get('province') or '-'}"
+                )
+                if st.button("🔄 Actualizar foto"):
+                    fetch_camera_image.clear()
+
+            img_bytes = fetch_camera_image(str(cam_sel["url_image"]))
+            if img_bytes is None:
+                st.warning("Esta cámara no está devolviendo imagen ahora mismo. Prueba con otra.")
+            else:
+                cv_feats = extract_camera_cv_features(img_bytes)
+                rendered = render_camera_analysis(img_bytes)
+                labels = describe_camera_features(cv_feats)
+
+                st.markdown("#### Paso a paso: de la foto a los números")
+                i1, i2, i3 = st.columns(3)
+                i1.image(img_bytes, caption="1. Foto real de la cámara", width="stretch")
+                i2.image(
+                    rendered["roi_png"],
+                    caption="2. Zona analizada: se ignora el cielo (parte oscurecida)",
+                    width="stretch",
+                )
+                i3.image(
+                    rendered["edges_png"],
+                    caption="3. Contornos detectados en la carretera (en amarillo)",
+                    width="stretch",
+                )
+
+                st.markdown("#### Resultado en palabras")
+                r1, r2, r3 = st.columns(3)
+                r1.metric(
+                    "💡 Luz",
+                    labels["luz"],
+                    f"{cv_feats['cam_brightness_mean']:.0f} / 255",
+                    delta_color="off",
+                )
+                r2.metric(
+                    "🌫️ Visibilidad",
+                    labels["visibilidad"].split(" (")[0],
+                    f"{cv_feats['cam_fog_visibility_score']:.2f} / 1",
+                    delta_color="off",
+                )
+                r3.metric(
+                    "🚗 Actividad en la calzada",
+                    labels["actividad"].split(" (")[0],
+                    f"{cv_feats['cam_road_clutter_score']:.2f} / 1",
+                    delta_color="off",
+                )
+
+                with st.expander("¿Cómo se calcula cada número?"):
+                    st.markdown(
+                        f"""
+                        | Medida | Valor | Cómo se obtiene |
+                        | --- | --- | --- |
+                        | Luminosidad | `{cv_feats["cam_brightness_mean"]}` | Brillo medio de la zona analizada (0 = negro, 255 = blanco). |
+                        | Contraste | `{cv_feats["cam_contrast_std"]}` | Cuánto varían los tonos: imagen plana o con niebla = contraste bajo. |
+                        | Densidad de bordes | `{cv_feats["cam_edge_density"]}` | Proporción de píxeles amarillos de la imagen 3 (filtro de Sobel). |
+                        | Visibilidad | `{cv_feats["cam_fog_visibility_score"]}` | Mezcla de nitidez (filtro Laplaciano) y contraste, de 0 a 1. |
+                        | Actividad | `{cv_feats["cam_road_clutter_score"]}` | Mezcla de bordes y contraste, de 0 a 1. Aproximación, no un conteo de coches. |
+                        """  # noqa: E501
+                    )
+
+                history = load_camera_history(str(cam_sel["camera_id"]))
+                st.markdown("#### Historial guardado automáticamente (Airflow, cada hora)")
+                if history.empty:
+                    st.caption(
+                        "Esta cámara aún no tiene capturas guardadas. El DAG 04 guarda "
+                        "15 cámaras por ejecución y va rotando."
+                    )
+                else:
+                    hist_plot = history.rename(
+                        columns={
+                            "captured_at": "Fecha",
+                            "cam_fog_visibility_score": "Visibilidad",
+                            "cam_road_clutter_score": "Actividad",
+                        }
+                    )
+                    st.caption(f"{len(history)} capturas guardadas para esta cámara.")
+                    st.line_chart(hist_plot.set_index("Fecha")[["Visibilidad", "Actividad"]])
 
 with tab_obs:
     st.subheader("Estado reciente del Data Warehouse, Predicciones y Drift (Evidently)")

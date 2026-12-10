@@ -24,13 +24,11 @@ logger = logging.getLogger(__name__)
     tags=["mlops", "training", "mlflow", "scikit-learn"],
     params={
         "lookback_days": Param(
-            60,
+            45,
             type="integer",
             minimum=7,
             maximum=730,
-            description=(
-                "Sliding window in days for training (60d balances volume & seasonal recency)."
-            ),
+            description=("Sliding window in days for training (45d won the A/B benchmark vs 60d)."),
         ),
         "min_improvement": Param(
             0.0,
@@ -54,7 +52,7 @@ def train_and_register_model_dag() -> None:
         from traffic_mlops.training.train import train_and_register
 
         params = context["params"]
-        lookback_days = int(params.get("lookback_days", 60))
+        lookback_days = int(params.get("lookback_days", 45))
         min_improvement = float(params.get("min_improvement", 0.0))
 
         try:

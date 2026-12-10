@@ -686,7 +686,7 @@ class EnrichmentLoader:
 
     def load_enriched_labeled_dataframe(
         self,
-        lookback_days: int | None = 60,
+        lookback_days: int | None = 45,
         exclude_routine_passes: bool = True,
     ) -> pd.DataFrame:
         """Load labeled incidences enriched with weather, flows, and camera CV features."""

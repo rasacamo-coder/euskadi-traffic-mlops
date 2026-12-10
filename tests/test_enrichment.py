@@ -241,3 +241,34 @@ def test_find_nearest_cameras_prioritizes_live_sources() -> None:
         prioritize_live_sources=True,
     )
     assert [r["camera_id"] for r in results] == ["2_77", "5_1"]
+
+
+def test_render_camera_analysis_and_plain_language_labels() -> None:
+    from traffic_mlops.vision.camera_cv import describe_camera_features, render_camera_analysis
+
+    img = Image.new("RGB", (640, 360), (40, 40, 40))
+    draw = ImageDraw.Draw(img)
+    for x in range(0, 640, 40):
+        draw.rectangle([x, 220, x + 20, 300], fill=(230, 230, 230))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG")
+
+    rendered = render_camera_analysis(buf.getvalue())
+    for key in ("roi_png", "edges_png"):
+        with Image.open(io.BytesIO(rendered[key])) as out:
+            assert out.format == "PNG"
+            assert out.size == (320, 180)
+
+    night = describe_camera_features(
+        {"cam_brightness_mean": 30, "cam_fog_visibility_score": 0.2, "cam_road_clutter_score": 0.1}
+    )
+    assert night["luz"] == "Noche o muy oscuro"
+    assert night["visibilidad"].startswith("Mala")
+    day = describe_camera_features(
+        {"cam_brightness_mean": 150, "cam_fog_visibility_score": 0.8, "cam_road_clutter_score": 0.9}
+    )
+    assert day == {
+        "luz": "De día",
+        "visibilidad": "Buena",
+        "actividad": "Alta (muchos contornos en la calzada)",
+    }

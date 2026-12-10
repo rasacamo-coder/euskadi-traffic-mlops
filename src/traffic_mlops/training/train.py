@@ -220,9 +220,7 @@ def _inspect_current_champion(
             X_future = X_val.loc[future_mask]
             y_future = y_val.loc[future_mask]
             champion_model = mlflow.sklearn.load_model(f"models:/{model_name}@{alias}")
-            champ_preds = champion_model.predict(
-                align_features_for_model(champion_model, X_future)
-            )
+            champ_preds = champion_model.predict(align_features_for_model(champion_model, X_future))
             cand_preds = candidate_pipeline.predict(
                 align_features_for_model(candidate_pipeline, X_future)
             )
@@ -474,7 +472,7 @@ def train_and_register(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train Euskadi traffic severity models.")
-    parser.add_argument("--lookback-days", type=int, default=60)
+    parser.add_argument("--lookback-days", type=int, default=45)
     parser.add_argument("--no-mlflow", action="store_true")
     parser.add_argument("--min-improvement", type=float, default=0.0)
     args = parser.parse_args()

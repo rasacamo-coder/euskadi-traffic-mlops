@@ -8,10 +8,13 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from PIL import Image
+from PIL import Image, ImageDraw
 from scipy.ndimage import laplace, sobel
 
 EARTH_RADIUS_KM = 6371.0
+ANALYSIS_WIDTH = 320
+ROI_TOP_FRACTION = 0.35
+EDGE_THRESHOLD = 35.0
 
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -23,23 +26,33 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2.0 * EARTH_RADIUS_KM * math.asin(min(1.0, math.sqrt(a)))
 
 
-def extract_camera_cv_features(image_bytes: bytes) -> dict[str, float | int]:
-    """Extract lightweight, drift-monitorable traffic & visibility features on CPU (~10ms)."""
+def _load_analysis_array(image_bytes: bytes) -> tuple[np.ndarray, int, int]:
+    """Decode JPEG/PNG bytes into a float RGB array resized to the analysis width."""
     with Image.open(io.BytesIO(image_bytes)) as img:
         orig_w, orig_h = img.size
         rgb = img.convert("RGB")
-        if orig_w > 320:
-            new_h = max(1, int(round(orig_h * (320.0 / orig_w))))
-            rgb = rgb.resize((320, new_h), Image.Resampling.BILINEAR)
+        if orig_w > ANALYSIS_WIDTH:
+            new_h = max(1, int(round(orig_h * (ANALYSIS_WIDTH / orig_w))))
+            rgb = rgb.resize((ANALYSIS_WIDTH, new_h), Image.Resampling.BILINEAR)
         arr = np.asarray(rgb, dtype=np.float32)
+    return arr, orig_w, orig_h
 
+
+def _roi_luma(arr: np.ndarray) -> tuple[np.ndarray, int]:
     h = arr.shape[0]
-    # Focus on the lower 65% road ROI to avoid sky/header overlays dominating stats
-    roi = arr[int(h * 0.35) :, :]
+    roi_top = int(h * ROI_TOP_FRACTION)
+    roi = arr[roi_top:, :]
     if roi.size == 0:
-        roi = arr
-
+        roi, roi_top = arr, 0
     luma = 0.299 * roi[:, :, 0] + 0.587 * roi[:, :, 1] + 0.114 * roi[:, :, 2]
+    return luma, roi_top
+
+
+def extract_camera_cv_features(image_bytes: bytes) -> dict[str, float | int]:
+    """Extract lightweight, drift-monitorable traffic & visibility features on CPU (~10ms)."""
+    arr, orig_w, orig_h = _load_analysis_array(image_bytes)
+    # Focus on the lower 65% road ROI to avoid sky/header overlays dominating stats
+    luma, _ = _roi_luma(arr)
 
     brightness_mean = float(np.mean(luma))
     contrast_std = float(np.std(luma))
@@ -47,7 +60,7 @@ def extract_camera_cv_features(image_bytes: bytes) -> dict[str, float | int]:
     gx = sobel(luma, axis=1)
     gy = sobel(luma, axis=0)
     grad_mag = np.hypot(gx, gy)
-    edge_density = float(np.mean(grad_mag > 35.0))
+    edge_density = float(np.mean(grad_mag > EDGE_THRESHOLD))
 
     lap_var = float(np.var(laplace(luma)))
     # Combine sharpness (Laplacian variance) and contrast into a bounded [0, 1] visibility score
@@ -67,6 +80,73 @@ def extract_camera_cv_features(image_bytes: bytes) -> dict[str, float | int]:
         "image_width": int(orig_w),
         "image_height": int(orig_h),
     }
+
+
+def render_camera_analysis(image_bytes: bytes) -> dict[str, bytes]:
+    """Render what the CV module 'sees': analyzed road area and detected edges (PNG bytes).
+
+    - ``roi_png``: the frame with the analyzed road area outlined and the ignored sky dimmed.
+    - ``edges_png``: dimmed grayscale frame with every detected edge pixel painted yellow.
+    """
+    arr, _, _ = _load_analysis_array(image_bytes)
+    luma, roi_top = _roi_luma(arr)
+    h, w = arr.shape[0], arr.shape[1]
+
+    roi_img = Image.fromarray(arr.astype(np.uint8))
+    shade = Image.new("RGBA", roi_img.size, (0, 0, 0, 0))
+    shade_draw = ImageDraw.Draw(shade)
+    shade_draw.rectangle([0, 0, w, roi_top], fill=(0, 0, 0, 150))
+    roi_img = Image.alpha_composite(roi_img.convert("RGBA"), shade)
+    draw = ImageDraw.Draw(roi_img)
+    draw.rectangle([1, roi_top, w - 2, h - 2], outline=(0, 230, 118, 255), width=3)
+    draw.text((6, max(roi_top - 14, 2)), "zona analizada", fill=(0, 230, 118, 255))
+
+    gx = sobel(luma, axis=1)
+    gy = sobel(luma, axis=0)
+    edges = np.hypot(gx, gy) > EDGE_THRESHOLD
+    gray_full = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    base = np.repeat((gray_full * 0.35)[:, :, None], 3, axis=2)
+    overlay = base.copy()
+    roi_view = overlay[roi_top:, :]
+    roi_view[edges] = np.array([255.0, 214.0, 0.0])
+    edges_img = Image.fromarray(np.clip(overlay, 0, 255).astype(np.uint8))
+
+    def _to_png(img: Image.Image) -> bytes:
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, format="PNG")
+        return buf.getvalue()
+
+    return {"roi_png": _to_png(roi_img), "edges_png": _to_png(edges_img)}
+
+
+def describe_camera_features(feats: dict[str, Any]) -> dict[str, str]:
+    """Translate the numeric CV features into plain-language labels for the UI."""
+    brightness = float(feats.get("cam_brightness_mean", 0.0))
+    visibility = float(feats.get("cam_fog_visibility_score", 0.0))
+    clutter = float(feats.get("cam_road_clutter_score", 0.0))
+
+    if brightness < 60:
+        light = "Noche o muy oscuro"
+    elif brightness < 110:
+        light = "Poca luz"
+    else:
+        light = "De día"
+
+    if visibility >= 0.6:
+        vis = "Buena"
+    elif visibility >= 0.4:
+        vis = "Regular"
+    else:
+        vis = "Mala (posible niebla, lluvia o lente sucia)"
+
+    if clutter >= 0.7:
+        activity = "Alta (muchos contornos en la calzada)"
+    elif clutter >= 0.4:
+        activity = "Media"
+    else:
+        activity = "Baja (calzada despejada o imagen plana)"
+
+    return {"luz": light, "visibilidad": vis, "actividad": activity}
 
 
 _LIVE_SOURCE_PRIORITY = {"2": 0, "6": 1}
