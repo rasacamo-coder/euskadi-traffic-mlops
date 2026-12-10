@@ -147,6 +147,33 @@ with st.sidebar:
 # ==============================================================================
 st.header("Predicción de Severidad de Incidencias de Tráfico en Euskadi")
 
+with st.expander(
+    "ℹ️ ¿Cómo se define la severidad BAJA / MEDIA / ALTA? (Criterio oficial de Trafikoa)"
+):
+    st.markdown(
+        """
+        La severidad predicha se basa en el campo oficial **`incidenceLevel`** publicado por el
+        **Centro de Gestión de Tráfico de Euskadi (CGTE — Trafikoa)** siguiendo la escala oficial
+        de colores de circulación (Trafikoa / DGT / DATEX II):
+
+        - 🟢 **`BAJA`** (`Blanco` / `Verde` / `Abierto`): circulación fluida o aviso informativo sin
+          retenciones ni restricciones relevantes.
+        - 🟠 **`MEDIA`** (`Amarillo` / `Precaución` / `Cadenas`): circulación condicionada,
+          retenciones puntuales, estrechamiento de carriles o restricciones parciales.
+        - 🔴 **`ALTA`** (`Rojo` / `Negro` / `Cerrado`): circulación muy difícil, retenciones
+          prolongadas, uso obligatorio de cadenas o **corte total** de la vía.
+
+        *Nota:* En la sala de control, los operadores asignan el color combinando cámaras de
+        tráfico, sensores de velocidad/aforo, partes de patrullas y meteorología; el modelo v1
+        estima la severidad únicamente a partir de la ficha de la incidencia.
+
+        **Fuentes oficiales:**
+        - [Trafikoa (Gobierno Vasco)](https://www.trafikoa.eus)
+        - [API Tráfico (Open Data Euskadi)](https://opendata.euskadi.eus/api-traffic/?api=traffic)
+        - [Niveles DGT](https://www.dgt.es/conoce-el-estado-del-trafico/recomendaciones-de-trafico/)
+        """
+    )
+
 tab_sim, tab_live, tab_obs = st.tabs(
     ["🎯 Simulador de Incidencia", "🗺️ Tráfico en Tiempo Real", "📊 Resumen MLOps & Drift"]
 )

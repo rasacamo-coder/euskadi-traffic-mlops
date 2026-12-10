@@ -7,6 +7,25 @@ Plataforma MLOps *end-to-end* construida sobre datos reales de la **API REST de 
 
 ---
 
+## Criterio Oficial de Severidad (`BAJA` / `MEDIA` / `ALTA`) y Fuentes Verificables
+
+La variable objetivo no es arbitraria: proviene del campo oficial **`incidenceLevel`** publicado por el **Centro de Gestión de Tráfico de Euskadi (CGTE — *Trafikoa*, Departamento de Seguridad del Gobierno Vasco)** junto con Diputaciones Forales y Ayuntamientos, siguiendo la escala estándar de niveles de circulación por colores (Trafikoa / DGT / DATEX II):
+
+| Clase en el modelo | Niveles oficiales (`incidenceLevel`) | Criterio oficial en carretera |
+| :---: | :--- | :--- |
+| 🟢 **`BAJA`** | `Blanco`, `Verde` *(o puerto `Abierto`)* | Circulación fluida o aviso informativo sin restricciones relevantes (p. ej., avería en arcén u obras señalizadas sin retención). |
+| 🟠 **`MEDIA`** | `Amarillo` *(o `Precaución` / `Cadenas`)* | Circulación condicionada o irregular: retenciones puntuales, estrechamiento/corte parcial de carriles o restricciones parciales (p. ej., a vehículos pesados). |
+| 🔴 **`ALTA`** | `Rojo`, `Negro` *(o `Cerrado` / `Cortado`)* | Circulación muy difícil, retenciones prolongadas, uso obligatorio de cadenas o **corte total** de la vía por accidente grave o temporal extremo. |
+
+> **¿En qué se basan los operadores del CGTE?** En la sala de control asignan el color combinando señales en tiempo real que no viajan dentro del JSON de `/incidences`: **cámaras de tráfico**, **sensores de aforo/velocidad**, **partes de patrullas de la Ertzaintza** sobre el terreno y **meteorología local (Euskalmet)**. Por eso el modelo tabular actual alcanza un techo natural cercano a `ROC-AUC ~0.72–0.74` usando solo la ficha de la incidencia; consulta [docs/ROADMAP_V2.md](docs/ROADMAP_V2.md) para el plan de enriquecimiento multimodal v2.
+
+**Fuentes oficiales verificables:**
+- Portal oficial de Tráfico del Gobierno Vasco (*Trafikoa*): https://www.trafikoa.eus
+- Especificación oficial de la API REST de Tráfico (*Open Data Euskadi*): https://opendata.euskadi.eus/api-traffic/?api=traffic
+- Criterios oficiales de niveles de circulación por colores (*Dirección General de Tráfico*): https://www.dgt.es/conoce-el-estado-del-trafico/recomendaciones-de-trafico/
+
+---
+
 ## Arquitectura del Sistema
 
 ```mermaid
