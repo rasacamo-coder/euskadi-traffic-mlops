@@ -1,4 +1,4 @@
-"""Training pipeline with scikit-learn, MLflow tracking, and Model Registry promotion."""
+"""Training pipeline with Walk-Forward CV, MLflow tracking, and fair Champion/Challenger gate."""
 
 from __future__ import annotations
 
@@ -13,12 +13,14 @@ from typing import Any
 
 import mlflow
 import mlflow.sklearn
+import numpy as np
 import pandas as pd
 from mlflow.models.signature import infer_signature
 from mlflow.tracking import MlflowClient
+from sklearn.base import clone
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import TimeSeriesSplit, train_test_split
 from sklearn.pipeline import Pipeline
 
 from traffic_mlops.config import Settings, get_settings
@@ -92,6 +94,49 @@ def split_train_validation(
     return X_tr, X_va, y_tr, y_va, "stratified"
 
 
+def compute_walk_forward_cv(
+    X: pd.DataFrame,
+    y: pd.Series,
+    estimator: Any,
+    n_splits: int = 4,
+) -> dict[str, float]:
+    """Evaluate chronological generalization using expanding-window Walk-Forward CV."""
+    if len(X) < (n_splits + 2) * 10:
+        return {}
+
+    tscv = TimeSeriesSplit(n_splits=n_splits)
+    fold_f1_scores: list[float] = []
+    fold_bal_acc_scores: list[float] = []
+
+    for train_idx, val_idx in tscv.split(X):
+        y_tr = y.iloc[train_idx]
+        y_va = y.iloc[val_idx]
+        if y_tr.nunique() < 2 or y_va.nunique() < 2:
+            continue
+
+        fold_pipe = Pipeline(
+            steps=[
+                ("preprocessor", build_preprocessor()),
+                ("classifier", clone(estimator)),
+            ]
+        )
+        fold_pipe.fit(X.iloc[train_idx], y_tr)
+        preds = fold_pipe.predict(X.iloc[val_idx])
+        fold_metrics = compute_classification_metrics(y_va, preds)
+        fold_f1_scores.append(fold_metrics["f1_macro"])
+        fold_bal_acc_scores.append(fold_metrics["balanced_accuracy"])
+
+    if not fold_f1_scores:
+        return {}
+
+    return {
+        "cv_f1_macro_mean": float(np.mean(fold_f1_scores)),
+        "cv_f1_macro_std": float(np.std(fold_f1_scores)),
+        "cv_balanced_accuracy_mean": float(np.mean(fold_bal_acc_scores)),
+        "cv_folds_evaluated": float(len(fold_f1_scores)),
+    }
+
+
 def _configure_mlflow_env(settings: Settings) -> None:
     os.environ["MLFLOW_S3_ENDPOINT_URL"] = settings.minio_endpoint
     os.environ["AWS_ACCESS_KEY_ID"] = settings.aws_access_key_id
@@ -101,13 +146,32 @@ def _configure_mlflow_env(settings: Settings) -> None:
     mlflow.set_experiment(settings.mlflow_experiment_name)
 
 
-def _get_current_champion_f1(client: MlflowClient, model_name: str, alias: str) -> float | None:
+def _evaluate_current_champion_on_holdout(
+    client: MlflowClient,
+    settings: Settings,
+    X_val: pd.DataFrame,
+    y_val: pd.Series,
+) -> tuple[float | None, str | None]:
+    """Load the active @champion pipeline and score it on the EXACT same holdout set."""
+    model_name = settings.mlflow_model_name
+    alias = settings.mlflow_model_alias
     try:
         mv = client.get_model_version_by_alias(model_name, alias)
-        run = client.get_run(mv.run_id)
-        return float(run.data.metrics.get("f1_macro")) if "f1_macro" in run.data.metrics else None
-    except Exception:
-        return None
+        champion_model = mlflow.sklearn.load_model(f"models:/{model_name}@{alias}")
+        champ_preds = champion_model.predict(X_val)
+        champ_metrics = compute_classification_metrics(y_val, champ_preds)
+        logger.info(
+            "Evaluated current @%s (v%s) on SAME holdout (%s rows) -> f1_macro=%.4f, bal_acc=%.4f",
+            alias,
+            mv.version,
+            len(X_val),
+            champ_metrics["f1_macro"],
+            champ_metrics["balanced_accuracy"],
+        )
+        return champ_metrics["f1_macro"], str(mv.version)
+    except Exception as exc:
+        logger.info("No active @%s model to evaluate on holdout (%s).", alias, exc)
+        return None, None
 
 
 def train_and_register(
@@ -116,12 +180,14 @@ def train_and_register(
     use_mlflow: bool = True,
     min_improvement: float = 0.0,
 ) -> dict[str, Any]:
-    """Train candidate models on labeled DataFrame, log to MLflow, and promote champion."""
+    """Train candidates with Walk-Forward CV, log to MLflow, and run fair Champion/Challenger."""
     settings = settings or get_settings()
 
     labeled = df.dropna(subset=["severity_label"]).copy()
     if len(labeled) < 30:
-        raise ValueError(f"Not enough labeled records to train (found {len(labeled)}, minimum 30).")
+        raise ValueError(
+            f"Not enough labeled records to train (found {len(labeled)}, minimum 30)."
+        )
 
     # Filter ultra-rare classes with < 2 samples to keep training/CV well-defined
     class_counts = labeled["severity_label"].value_counts()
@@ -149,10 +215,12 @@ def train_and_register(
     results: list[TrainingCandidateResult] = []
 
     for candidate_name, estimator in candidates.items():
+        cv_metrics = compute_walk_forward_cv(X, y, estimator=estimator, n_splits=4)
+
         pipe = Pipeline(
             steps=[
                 ("preprocessor", build_preprocessor()),
-                ("classifier", estimator),
+                ("classifier", clone(estimator)),
             ]
         )
         pipe.fit(X_train, y_train)
@@ -160,7 +228,10 @@ def train_and_register(
         classes = list(pipe.classes_)
         y_proba = pipe.predict_proba(X_val) if hasattr(pipe, "predict_proba") else None
 
-        metrics = compute_classification_metrics(y_val, y_pred, y_proba=y_proba, classes=classes)
+        metrics = {
+            **compute_classification_metrics(y_val, y_pred, y_proba=y_proba, classes=classes),
+            **cv_metrics,
+        }
         summary = build_evaluation_summary(y_val, y_pred, classes=classes)
 
         run_id: str | None = None
@@ -175,6 +246,7 @@ def train_and_register(
                         "n_val": len(X_val),
                         "n_features": X.shape[1],
                         "classes": ",".join(classes),
+                        "evaluation_mode": "walk_forward_cv_and_same_holdout_gate",
                     }
                 )
                 mlflow.log_metrics(metrics)
@@ -205,15 +277,23 @@ def train_and_register(
             )
         )
 
-    best = max(results, key=lambda r: r.metrics["f1_macro"])
+    # Select best candidate using Walk-Forward CV mean F1 when available, else holdout F1
+    best = max(
+        results,
+        key=lambda r: r.metrics.get("cv_f1_macro_mean", r.metrics["f1_macro"]),
+    )
     promoted = False
     registered_version: str | None = None
     previous_champion_f1: float | None = None
+    previous_champion_version: str | None = None
 
     if use_mlflow and best.run_id is not None:
         client = MlflowClient(tracking_uri=settings.mlflow_tracking_uri)
-        previous_champion_f1 = _get_current_champion_f1(
-            client, settings.mlflow_model_name, settings.mlflow_model_alias
+        previous_champion_f1, previous_champion_version = _evaluate_current_champion_on_holdout(
+            client=client,
+            settings=settings,
+            X_val=X_val,
+            y_val=y_val,
         )
         model_uri = f"runs:/{best.run_id}/model"
         mv = mlflow.register_model(model_uri=model_uri, name=settings.mlflow_model_name)
@@ -231,21 +311,25 @@ def train_and_register(
                 version=registered_version,
             )
             logger.info(
-                "Promoted %s v%s (%s, f1_macro=%.4f) to @%s (prev=%s)",
+                "Promoted %s v%s (%s, holdout f1_macro=%.4f) to @%s "
+                "(prev v%s on same holdout=%.4f)",
                 settings.mlflow_model_name,
                 registered_version,
                 best.model_name,
                 best.metrics["f1_macro"],
                 settings.mlflow_model_alias,
-                previous_champion_f1,
+                previous_champion_version,
+                previous_champion_f1 if previous_champion_f1 is not None else -1.0,
             )
         else:
             logger.info(
-                "Challenger %s v%s (f1_macro=%.4f) did NOT beat @%s (f1_macro=%.4f)",
+                "Challenger %s v%s (holdout f1_macro=%.4f) did NOT beat @%s v%s "
+                "(same holdout f1_macro=%.4f)",
                 settings.mlflow_model_name,
                 registered_version,
                 best.metrics["f1_macro"],
                 settings.mlflow_model_alias,
+                previous_champion_version,
                 previous_champion_f1,
             )
 
@@ -255,7 +339,9 @@ def train_and_register(
         "best_run_id": best.run_id,
         "registered_version": registered_version,
         "promoted_to_champion": promoted,
-        "previous_champion_f1": previous_champion_f1,
+        "previous_champion_version": previous_champion_version,
+        "previous_champion_f1_same_holdout": previous_champion_f1,
+        "champion_eval_strategy": "same_holdout_apples_to_apples",
         "all_candidates": {r.model_name: r.metrics for r in results},
     }
 

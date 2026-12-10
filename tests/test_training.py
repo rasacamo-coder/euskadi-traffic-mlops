@@ -61,3 +61,5 @@ def test_train_and_register_offline_trains_all_candidates() -> None:
     }
     assert len(outcome["all_candidates"]) == 3
     assert 0.0 <= outcome["best_metrics"]["f1_macro"] <= 1.0
+    assert "cv_f1_macro_mean" in outcome["best_metrics"]
+    assert outcome["champion_eval_strategy"] == "same_holdout_apples_to_apples"
