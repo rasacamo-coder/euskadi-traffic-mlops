@@ -111,3 +111,82 @@ CREATE INDEX IF NOT EXISTS idx_column_drift_run_at
     ON monitoring.column_drift_metrics (run_at);
 CREATE INDEX IF NOT EXISTS idx_column_drift_column_name
     ON monitoring.column_drift_metrics (column_name);
+
+-- ============================================================================
+-- v2 Multimodal Enrichment Tables (Meters, Flows, Weather, Cameras & CV)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS dw.traffic_meters (
+    meter_id        TEXT PRIMARY KEY,
+    source_id       TEXT,
+    meter_code      TEXT,
+    description     TEXT,
+    province        TEXT,
+    municipality    TEXT,
+    latitude        DOUBLE PRECISION NOT NULL,
+    longitude       DOUBLE PRECISION NOT NULL,
+    updated_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS dw.traffic_flows (
+    meter_id        TEXT NOT NULL,
+    source_id       TEXT,
+    flow_date       DATE NOT NULL,
+    time_rank       TEXT NOT NULL,
+    slot_start_min  INTEGER NOT NULL,
+    total_vehicles  INTEGER,
+    speed_avg       DOUBLE PRECISION,
+    ingested_at     TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (meter_id, flow_date, time_rank)
+);
+
+CREATE INDEX IF NOT EXISTS idx_traffic_flows_date_slot
+    ON dw.traffic_flows (flow_date, slot_start_min);
+
+CREATE TABLE IF NOT EXISTS dw.weather_observations (
+    province        TEXT NOT NULL,
+    obs_date        DATE NOT NULL,
+    hour            INTEGER NOT NULL,
+    temp_c          DOUBLE PRECISION,
+    precip_mm       DOUBLE PRECISION,
+    precip_3h_mm    DOUBLE PRECISION,
+    wind_gust_kmh   DOUBLE PRECISION,
+    weather_code    INTEGER,
+    source          TEXT DEFAULT 'open_meteo',
+    ingested_at     TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (province, obs_date, hour)
+);
+
+CREATE INDEX IF NOT EXISTS idx_weather_obs_date_hour
+    ON dw.weather_observations (obs_date, hour);
+
+CREATE TABLE IF NOT EXISTS dw.traffic_cameras (
+    camera_id       TEXT PRIMARY KEY,
+    source_id       TEXT,
+    camera_name     TEXT,
+    road            TEXT,
+    kilometer       DOUBLE PRECISION,
+    address         TEXT,
+    province        TEXT,
+    url_image       TEXT,
+    latitude        DOUBLE PRECISION,
+    longitude       DOUBLE PRECISION,
+    updated_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS dw.camera_cv_features (
+    id                        BIGSERIAL PRIMARY KEY,
+    camera_id                 TEXT NOT NULL,
+    captured_at               TIMESTAMP WITH TIME ZONE NOT NULL,
+    cam_brightness_mean       DOUBLE PRECISION,
+    cam_contrast_std          DOUBLE PRECISION,
+    cam_edge_density          DOUBLE PRECISION,
+    cam_fog_visibility_score  DOUBLE PRECISION,
+    cam_road_clutter_score    DOUBLE PRECISION,
+    image_width               INTEGER,
+    image_height              INTEGER,
+    snapshot_s3_uri           TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_camera_cv_cam_time
+    ON dw.camera_cv_features (camera_id, captured_at DESC);

@@ -50,6 +50,29 @@ class TrafficIncidenceInput(BaseModel):
     request_source: str = Field(
         default="api", description="Origen de la petición (api, streamlit, batch)"
     )
+    enrich_from_feature_store: bool = Field(
+        default=True,
+        description="Si True, completa clima/flujo desde el Feature Store cuando no se envían.",
+    )
+    # Optional v2 multimodal features
+    temp_c: float | None = Field(default=None, description="Temperatura (°C)")
+    precip_mm: float | None = Field(default=None, description="Precipitación horaria (mm)")
+    precip_3h_mm: float | None = Field(default=None, description="Precipitación acumulada 3h (mm)")
+    wind_gust_kmh: float | None = Field(default=None, description="Rachas de viento (km/h)")
+    nearest_meter_dist_km: float | None = Field(default=None, description="Distancia a espira (km)")
+    flow_vehicles_15m: float | None = Field(default=None, description="Vehículos en 15 min")
+    flow_speed_avg: float | None = Field(default=None, description="Velocidad media (km/h)")
+    cam_brightness_mean: float | None = Field(
+        default=None, description="Luminosidad cámara [0-255]"
+    )
+    cam_contrast_std: float | None = Field(default=None, description="Contraste imagen cámara")
+    cam_edge_density: float | None = Field(default=None, description="Densidad de bordes calzada")
+    cam_fog_visibility_score: float | None = Field(
+        default=None, description="Índice de visibilidad / niebla [0-1]"
+    )
+    cam_road_clutter_score: float | None = Field(
+        default=None, description="Índice visual de ocupación [0-1]"
+    )
 
 
 class PredictionResponse(BaseModel):
@@ -87,3 +110,15 @@ class ModelInfoResponse(BaseModel):
     run_id: str | None
     metrics: dict[str, float]
     loaded_at: str | None
+
+
+class NearestCameraResponse(BaseModel):
+    found: bool
+    camera_id: str | None = None
+    camera_name: str | None = None
+    road: str | None = None
+    kilometer: float | None = None
+    province: str | None = None
+    url_image: str | None = None
+    distance_km: float | None = None
+    cv_features: dict[str, float | int] | None = None

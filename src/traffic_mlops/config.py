@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     minio_bucket_raw: str = "raw-traffic"
     minio_bucket_mlflow: str = "mlflow-artifacts"
     minio_bucket_evidently: str = "evidently-reports"
+    minio_bucket_cameras: str = "camera-snapshots"
 
     # MLflow
     mlflow_tracking_uri: str = "http://localhost:5000"
@@ -36,9 +37,15 @@ class Settings(BaseSettings):
     mlflow_model_name: str = "euskadi-traffic-severity"
     mlflow_model_alias: str = "champion"
 
-    # Serving & External API
+    # Serving & External APIs
     api_base_url: str = "http://localhost:8000"
     euskadi_traffic_api_url: str = "https://api.euskadi.eus/traffic/v1.0"
+    open_meteo_archive_url: str = "https://archive-api.open-meteo.com/v1/archive"
+    open_meteo_forecast_url: str = "https://api.open-meteo.com/v1/forecast"
+    euskalmet_api_url: str = "https://api.euskadi.eus/euskalmet"
+    euskalmet_private_key_path: str | None = None
+    euskalmet_email: str | None = None
+    euskalmet_issuer: str = "euskadi-traffic-mlops"
 
     @property
     def dw_sqlalchemy_url(self) -> str:

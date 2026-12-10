@@ -25,7 +25,12 @@ from sklearn.model_selection import TimeSeriesSplit, train_test_split
 from sklearn.pipeline import Pipeline
 
 from traffic_mlops.config import Settings, get_settings
-from traffic_mlops.features.preprocessing import build_preprocessor, extract_features
+from traffic_mlops.features.preprocessing import (
+    V2_ENRICHMENT_FEATURES,
+    build_preprocessor,
+    extract_features,
+)
+from traffic_mlops.ingestion.enrichment_loader import EnrichmentLoader
 from traffic_mlops.ingestion.loader import TrafficDataLoader
 from traffic_mlops.training.evaluate import (
     build_evaluation_summary,
@@ -277,6 +282,16 @@ def train_and_register(
     X = extract_features(labeled)
     y = labeled["severity_label"].astype(str)
 
+    has_v2 = bool(X[V2_ENRICHMENT_FEATURES].notna().any().any())
+    feature_set_version = "v2_multimodal" if has_v2 else "v1_base"
+    coverage_metrics = {
+        "weather_coverage_pct": round(float(X["temp_c"].notna().mean() * 100.0), 2),
+        "flow_coverage_pct": round(float(X["flow_vehicles_15m"].notna().mean() * 100.0), 2),
+        "camera_cv_coverage_pct": round(
+            float(X["cam_fog_visibility_score"].notna().mean() * 100.0), 2
+        ),
+    }
+
     X_train, X_val, y_train, y_val, train_idx, val_idx, split_strategy = split_train_validation(
         X, y
     )
@@ -318,6 +333,7 @@ def train_and_register(
         metrics = {
             **compute_classification_metrics(y_val, y_pred, y_proba=y_proba, classes=classes),
             **cv_metrics,
+            **coverage_metrics,
         }
         summary = build_evaluation_summary(y_val, y_pred, classes=classes)
 
@@ -328,6 +344,7 @@ def train_and_register(
                 mlflow.log_params(
                     {
                         "candidate_model": candidate_name,
+                        "feature_set_version": feature_set_version,
                         "split_strategy": split_strategy,
                         "n_train": len(X_train),
                         "n_val": len(X_val),
@@ -435,6 +452,8 @@ def train_and_register(
 
     return {
         "best_model": best.model_name,
+        "feature_set_version": feature_set_version,
+        "coverage_metrics": coverage_metrics,
         "best_metrics": best.metrics,
         "best_run_id": best.run_id,
         "registered_version": registered_version,
@@ -455,8 +474,11 @@ def main() -> None:
     parser.add_argument("--min-improvement", type=float, default=0.0)
     args = parser.parse_args()
 
-    loader = TrafficDataLoader()
-    df = loader.load_labeled_dataframe(lookback_days=args.lookback_days)
+    try:
+        df = EnrichmentLoader().load_enriched_labeled_dataframe(lookback_days=args.lookback_days)
+    except Exception as exc:
+        logger.warning("EnrichmentLoader unavailable (%s), falling back to base DW loader.", exc)
+        df = TrafficDataLoader().load_labeled_dataframe(lookback_days=args.lookback_days)
     outcome = train_and_register(
         df,
         use_mlflow=not args.no_mlflow,

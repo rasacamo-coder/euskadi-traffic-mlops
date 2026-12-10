@@ -1,0 +1,101 @@
+"""Lightweight CPU image feature extraction and spatial camera lookup."""
+
+from __future__ import annotations
+
+import io
+import math
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from PIL import Image
+from scipy.ndimage import laplace, sobel
+
+EARTH_RADIUS_KM = 6371.0
+
+
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Compute great-circle distance in kilometers between two WGS84 points."""
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+    return 2.0 * EARTH_RADIUS_KM * math.asin(min(1.0, math.sqrt(a)))
+
+
+def extract_camera_cv_features(image_bytes: bytes) -> dict[str, float | int]:
+    """Extract lightweight, drift-monitorable traffic & visibility features on CPU (~10ms)."""
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        orig_w, orig_h = img.size
+        rgb = img.convert("RGB")
+        if orig_w > 320:
+            new_h = max(1, int(round(orig_h * (320.0 / orig_w))))
+            rgb = rgb.resize((320, new_h), Image.Resampling.BILINEAR)
+        arr = np.asarray(rgb, dtype=np.float32)
+
+    h = arr.shape[0]
+    # Focus on the lower 65% road ROI to avoid sky/header overlays dominating stats
+    roi = arr[int(h * 0.35) :, :]
+    if roi.size == 0:
+        roi = arr
+
+    luma = 0.299 * roi[:, :, 0] + 0.587 * roi[:, :, 1] + 0.114 * roi[:, :, 2]
+
+    brightness_mean = float(np.mean(luma))
+    contrast_std = float(np.std(luma))
+
+    gx = sobel(luma, axis=1)
+    gy = sobel(luma, axis=0)
+    grad_mag = np.hypot(gx, gy)
+    edge_density = float(np.mean(grad_mag > 35.0))
+
+    lap_var = float(np.var(laplace(luma)))
+    # Combine sharpness (Laplacian variance) and contrast into a bounded [0, 1] visibility score
+    sharpness_norm = min(1.0, math.log1p(lap_var) / 9.0)
+    contrast_norm = min(1.0, contrast_std / 65.0)
+    fog_visibility_score = round(0.6 * sharpness_norm + 0.4 * contrast_norm, 4)
+
+    # Bounded [0, 1] proxy for visual road occupancy/clutter from edges and local variance
+    road_clutter_score = round(min(1.0, 0.7 * (edge_density / 0.45) + 0.3 * contrast_norm), 4)
+
+    return {
+        "cam_brightness_mean": round(brightness_mean, 2),
+        "cam_contrast_std": round(contrast_std, 2),
+        "cam_edge_density": round(edge_density, 4),
+        "cam_fog_visibility_score": fog_visibility_score,
+        "cam_road_clutter_score": road_clutter_score,
+        "image_width": int(orig_w),
+        "image_height": int(orig_h),
+    }
+
+
+def find_nearest_camera(
+    lat: float,
+    lon: float,
+    cameras_df: pd.DataFrame,
+    max_km: float = 5.0,
+    require_image: bool = True,
+) -> dict[str, Any] | None:
+    """Return metadata and distance of the closest valid camera within `max_km`."""
+    if cameras_df.empty or pd.isna(lat) or pd.isna(lon):
+        return None
+
+    df = cameras_df.dropna(subset=["latitude", "longitude"]).copy()
+    if require_image and "url_image" in df.columns:
+        df = df[df["url_image"].fillna("").astype(str).str.startswith("http")]
+    if df.empty:
+        return None
+
+    best_row: dict[str, Any] | None = None
+    best_dist = float("inf")
+    for _, row in df.iterrows():
+        dist = haversine_km(float(lat), float(lon), float(row["latitude"]), float(row["longitude"]))
+        if dist < best_dist:
+            best_dist = dist
+            best_row = row.to_dict()
+
+    if best_row is None or best_dist > max_km:
+        return None
+
+    best_row["distance_km"] = round(best_dist, 3)
+    return best_row

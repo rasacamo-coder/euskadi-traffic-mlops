@@ -27,6 +27,31 @@ CATEGORICAL_FEATURES = [
     "time_slot",
 ]
 
+V2_WEATHER_FEATURES = [
+    "temp_c",
+    "precip_mm",
+    "precip_3h_mm",
+    "wind_gust_kmh",
+    "is_freezing_risk",
+    "is_heavy_rain",
+]
+
+V2_FLOW_FEATURES = [
+    "nearest_meter_dist_km",
+    "flow_vehicles_15m",
+    "flow_speed_avg",
+]
+
+V2_CAMERA_CV_FEATURES = [
+    "cam_brightness_mean",
+    "cam_contrast_std",
+    "cam_edge_density",
+    "cam_fog_visibility_score",
+    "cam_road_clutter_score",
+]
+
+V2_ENRICHMENT_FEATURES = V2_WEATHER_FEATURES + V2_FLOW_FEATURES + V2_CAMERA_CV_FEATURES
+
 NUMERIC_FEATURES = [
     "latitude",
     "longitude",
@@ -38,6 +63,7 @@ NUMERIC_FEATURES = [
     "month",
     "is_weekend",
     "has_valid_coords",
+    *V2_ENRICHMENT_FEATURES,
 ]
 
 ALL_MODEL_FEATURES = CATEGORICAL_FEATURES + NUMERIC_FEATURES
@@ -72,8 +98,9 @@ def normalize_province(value: Any) -> str:
 
 
 def normalize_road(value: Any) -> str:
-    """Standardize road codes such as 'AP-1 ', 'bi-636', etc."""
+    """Standardize road codes such as 'AP-1 ', 'N - 637', 'bi-636', etc."""
     raw = normalize_text(value, default="DESCONOCIDA").upper()
+    raw = re.sub(r"\s*-\s*", "-", raw)
     raw = re.sub(r"\s+", " ", raw).strip()
     return raw
 
@@ -234,6 +261,34 @@ def extract_features(df: pd.DataFrame) -> pd.DataFrame:
     out["is_weekend"] = (out["day_of_week"] >= 5).astype(int)
     out["time_slot"] = out["hour"].map(_compute_time_slot)
 
+    # Optional v2 multimodal numeric features (preserved as NaN when absent)
+    raw_v2_cols = [
+        "temp_c",
+        "precip_mm",
+        "precip_3h_mm",
+        "wind_gust_kmh",
+        "nearest_meter_dist_km",
+        "flow_vehicles_15m",
+        "flow_speed_avg",
+        "cam_brightness_mean",
+        "cam_contrast_std",
+        "cam_edge_density",
+        "cam_fog_visibility_score",
+        "cam_road_clutter_score",
+    ]
+    for col in raw_v2_cols:
+        if col in df.columns:
+            out[col] = df[col].map(safe_float)
+        else:
+            out[col] = np.nan
+
+    out["is_freezing_risk"] = np.where(
+        out["temp_c"].notna(), (out["temp_c"] <= 2.0).astype(float), np.nan
+    )
+    out["is_heavy_rain"] = np.where(
+        out["precip_mm"].notna(), (out["precip_mm"] >= 4.0).astype(float), np.nan
+    )
+
     return out[ALL_MODEL_FEATURES]
 
 
@@ -241,7 +296,7 @@ def build_preprocessor() -> ColumnTransformer:
     """Build the scikit-learn ColumnTransformer for numeric & categorical features."""
     numeric_pipeline = Pipeline(
         steps=[
-            ("imputer", SimpleImputer(strategy="median")),
+            ("imputer", SimpleImputer(strategy="median", keep_empty_features=True)),
             ("scaler", StandardScaler()),
         ]
     )

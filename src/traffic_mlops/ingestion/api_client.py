@@ -108,3 +108,64 @@ class EuskadiTrafficClient:
                 break
 
         return all_items
+
+    def _fetch_paginated(
+        self,
+        endpoint: str,
+        items_key: str,
+        max_pages: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Generic paginator for Open Data Euskadi Traffic v1.0 endpoints."""
+        all_items: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            payload = self._get_json(endpoint, params={"_page": page})
+            items = payload.get(items_key) or []
+            total_pages = int(payload.get("totalPages") or 1)
+            all_items.extend(items)
+            if page >= total_pages or not items:
+                break
+            if max_pages is not None and page >= max_pages:
+                break
+            page += 1
+        return all_items
+
+    def fetch_meters(self, max_pages: int | None = None) -> list[dict[str, Any]]:
+        """Fetch GeoJSON Feature objects for traffic measurement meters."""
+        return self._fetch_paginated(
+            f"{self.base_url}/meters", items_key="features", max_pages=max_pages
+        )
+
+    def fetch_cameras(self, max_pages: int | None = None) -> list[dict[str, Any]]:
+        """Fetch traffic CCTV camera metadata from Open Data Euskadi."""
+        return self._fetch_paginated(
+            f"{self.base_url}/cameras", items_key="cameras", max_pages=max_pages
+        )
+
+    def fetch_flows_by_meter(
+        self,
+        target_date: date,
+        meter_id: str,
+        max_pages: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Fetch 15-minute traffic flow readings for a specific meter and date."""
+        endpoint = (
+            f"{self.base_url}/flows/byDate/"
+            f"{target_date.year}/{target_date.month:02d}/{target_date.day:02d}"
+            f"/byMeter/{meter_id}"
+        )
+        rows = self._fetch_paginated(endpoint, items_key="flows", max_pages=max_pages)
+        return [r for r in rows if str(r.get("meterId") or "-1").strip() != "-1"]
+
+    def fetch_flows_by_date(
+        self,
+        target_date: date,
+        max_pages: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Fetch paginated traffic flows for a date, dropping orphan meterId='-1' rows."""
+        endpoint = (
+            f"{self.base_url}/flows/byDate/"
+            f"{target_date.year}/{target_date.month:02d}/{target_date.day:02d}"
+        )
+        rows = self._fetch_paginated(endpoint, items_key="flows", max_pages=max_pages)
+        return [r for r in rows if str(r.get("meterId") or "-1").strip() != "-1"]

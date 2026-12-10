@@ -10,20 +10,25 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, HTTPException
+import requests
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
 from traffic_mlops.config import get_settings
 from traffic_mlops.features.preprocessing import extract_features
+from traffic_mlops.ingestion.api_client import EuskadiTrafficClient
+from traffic_mlops.ingestion.enrichment_loader import EnrichmentLoader, normalize_camera_record
 from traffic_mlops.serving.model_loader import ServingState, predict_dataframe
 from traffic_mlops.serving.schemas import (
     BatchPredictionRequest,
     BatchPredictionResponse,
     HealthResponse,
     ModelInfoResponse,
+    NearestCameraResponse,
     PredictionResponse,
     TrafficIncidenceInput,
 )
+from traffic_mlops.vision.camera_cv import extract_camera_cv_features, find_nearest_camera
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -60,6 +65,49 @@ def _clean_nan(value: Any) -> Any:
     return value
 
 
+def _enrich_payload_rows(items: list[TrafficIncidenceInput]) -> list[dict[str, Any]]:
+    rows = [item.model_dump() for item in items]
+    needs_lookup = any(
+        r.get("enrich_from_feature_store", True) and r.get("temp_c") is None for r in rows
+    )
+    if not needs_lookup:
+        return rows
+
+    try:
+        enrichment_loader = EnrichmentLoader(serving_state.settings)
+        for row in rows:
+            if not row.get("enrich_from_feature_store", True):
+                continue
+            if row.get("temp_c") is not None and row.get("flow_vehicles_15m") is not None:
+                continue
+            online = enrichment_loader.lookup_online_enrichment(
+                province=str(row.get("province") or ""),
+                lat=row.get("latitude"),
+                lon=row.get("longitude"),
+                hour=int(row.get("hour") or 12),
+            )
+            for k, v in online.items():
+                if row.get(k) is None:
+                    row[k] = v
+    except Exception as exc:
+        logger.debug("Online feature store lookup skipped: %s", exc)
+
+    return rows
+
+
+def _load_cameras_catalog() -> pd.DataFrame:
+    try:
+        df = EnrichmentLoader(serving_state.settings).load_cameras_dataframe()
+        if not df.empty:
+            return df
+    except Exception as exc:
+        logger.debug("PostgreSQL camera catalog unavailable (%s), falling back to API.", exc)
+
+    raw_cams = EuskadiTrafficClient().fetch_cameras(max_pages=25)
+    cleaned = [normalize_camera_record(c) for c in raw_cams]
+    return pd.DataFrame(cleaned)
+
+
 def _run_inference(items: list[TrafficIncidenceInput]) -> tuple[list[PredictionResponse], float]:
     if not serving_state.is_loaded:
         # Try lazy reload once in case model was promoted after API started
@@ -72,7 +120,7 @@ def _run_inference(items: list[TrafficIncidenceInput]) -> tuple[list[PredictionR
             )
 
     t0 = time.perf_counter()
-    raw_df = pd.DataFrame([item.model_dump() for item in items])
+    raw_df = pd.DataFrame(_enrich_payload_rows(items))
     features_df = extract_features(raw_df)
 
     preds, probas_list, confidences = predict_dataframe(serving_state.model, features_df)
@@ -173,4 +221,38 @@ def predict_batch(payload: BatchPredictionRequest) -> BatchPredictionResponse:
         predictions=responses,
         count=len(responses),
         total_latency_ms=total_ms,
+    )
+
+
+@app.get("/cameras/nearest", response_model=NearestCameraResponse, tags=["Cameras"])
+def nearest_camera(
+    lat: float = Query(..., description="Latitud WGS84"),
+    lon: float = Query(..., description="Longitud WGS84"),
+    max_km: float = Query(default=5.0, ge=0.1, le=50.0),
+    analyze_image: bool = Query(default=False, description="Extraer métricas CV de la imagen"),
+) -> NearestCameraResponse:
+    cameras_df = _load_cameras_catalog()
+    cam = find_nearest_camera(lat=lat, lon=lon, cameras_df=cameras_df, max_km=max_km)
+    if not cam:
+        return NearestCameraResponse(found=False)
+
+    cv_feats: dict[str, float | int] | None = None
+    if analyze_image and cam.get("url_image"):
+        try:
+            img_resp = requests.get(str(cam["url_image"]), timeout=8)
+            img_resp.raise_for_status()
+            cv_feats = extract_camera_cv_features(img_resp.content)
+        except Exception as exc:
+            logger.warning("Could not analyze camera image %s: %s", cam.get("url_image"), exc)
+
+    return NearestCameraResponse(
+        found=True,
+        camera_id=str(cam.get("camera_id") or ""),
+        camera_name=cam.get("camera_name"),
+        road=cam.get("road"),
+        kilometer=cam.get("kilometer"),
+        province=cam.get("province"),
+        url_image=cam.get("url_image"),
+        distance_km=cam.get("distance_km"),
+        cv_features=cv_feats,
     )

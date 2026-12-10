@@ -21,6 +21,8 @@ from traffic_mlops.features.preprocessing import (
     normalize_severity_level,
 )
 from traffic_mlops.ingestion.api_client import EuskadiTrafficClient
+from traffic_mlops.ingestion.enrichment_loader import EnrichmentLoader, normalize_camera_record
+from traffic_mlops.vision.camera_cv import extract_camera_cv_features, find_nearest_camera
 
 st.set_page_config(
     page_title="Euskadi Traffic MLOps",
@@ -74,6 +76,23 @@ def get_s3_client():
         aws_secret_access_key=settings.aws_secret_access_key,
         region_name=settings.aws_default_region,
     )
+
+
+@st.cache_data(ttl=3600)
+def get_cameras_catalog() -> pd.DataFrame:
+    """Load reprojected WGS84 camera catalog from PostgreSQL or live API fallback."""
+    try:
+        df = EnrichmentLoader(settings).load_cameras_dataframe()
+        if not df.empty:
+            return df
+    except Exception:
+        pass
+    try:
+        raw_cams = EuskadiTrafficClient().fetch_cameras(max_pages=25)
+        cleaned = [normalize_camera_record(c) for c in raw_cams]
+        return pd.DataFrame(cleaned).dropna(subset=["latitude", "longitude"])
+    except Exception:
+        return pd.DataFrame()
 
 
 def list_evidently_reports() -> list[str]:
@@ -242,6 +261,24 @@ with tab_sim:
         )
         month = c13.slider("Mes", 1, 12, now.month)
 
+        with st.expander("🌦️ Contexto Meteorológico y de Flujo (Opcional v2)"):
+            use_manual_v2 = st.checkbox(
+                "Sobrescribir contexto clima/flujo manualmente (si no, usa Feature Store)",
+                value=False,
+            )
+            v2_c1, v2_c2, v2_c3, v2_c4, v2_c5 = st.columns(5)
+            temp_c = v2_c1.number_input("Temp (°C)", value=11.0, step=0.5)
+            precip_mm = v2_c2.number_input("Lluvia 1h (mm)", min_value=0.0, value=0.0, step=0.5)
+            wind_gust_kmh = v2_c3.number_input(
+                "Rachas viento (km/h)", min_value=0.0, value=15.0, step=5.0
+            )
+            flow_vehicles_15m = v2_c4.number_input(
+                "Vehículos / 15m", min_value=0.0, value=120.0, step=10.0
+            )
+            flow_speed_avg = v2_c5.number_input(
+                "Vel. media (km/h)", min_value=0.0, value=85.0, step=5.0
+            )
+
         submitted = st.form_submit_button("Predecir severidad", type="primary", width="stretch")
 
     if submitted:
@@ -261,6 +298,18 @@ with tab_sim:
             "month": month,
             "request_source": "streamlit_simulator",
         }
+        if use_manual_v2:
+            payload.update(
+                {
+                    "temp_c": temp_c,
+                    "precip_mm": precip_mm,
+                    "precip_3h_mm": precip_mm,
+                    "wind_gust_kmh": wind_gust_kmh,
+                    "flow_vehicles_15m": flow_vehicles_15m,
+                    "flow_speed_avg": flow_speed_avg,
+                    "enrich_from_feature_store": False,
+                }
+            )
         ok_pred, pred_resp = fetch_api_json("/predict", method="POST", payload=payload)
         if not ok_pred:
             st.error(f"Error en la predicción: {pred_resp}")
@@ -463,6 +512,58 @@ with tab_live:
         if not only_labeled and not labeled_df.empty and "coincide" in labeled_df.columns:
             st.markdown("#### 🔍 Comparativa directa: Nivel Oficial vs Predicho")
             st.dataframe(labeled_df[display_cols], width="stretch", hide_index=True)
+
+        if not geo_df.empty:
+            st.markdown("#### 📷 Cámara de Tráfico Más Cercana (Open Data Euskadi + Visión CPU)")
+            cams_df = get_cameras_catalog()
+            if cams_df.empty:
+                st.info("No se pudo cargar el catálogo de cámaras en este momento.")
+            else:
+                options = geo_df.reset_index(drop=True)
+                selected_idx = st.selectbox(
+                    "Selecciona una incidencia del mapa para inspeccionar la cámara más cercana",
+                    options=list(options.index),
+                    format_func=lambda i: (
+                        f"{options.loc[i, 'carretera']} ({options.loc[i, 'provincia']}) · "
+                        f"{options.loc[i, 'tipo']} — {options.loc[i, 'causa']}"
+                    ),
+                )
+                sel = options.loc[selected_idx]
+                nearest = find_nearest_camera(
+                    float(sel["lat"]),
+                    float(sel["lon"]),
+                    cams_df,
+                    max_km=10.0,
+                    require_image=True,
+                )
+                if not nearest:
+                    st.info("No hay cámaras con imagen en directo a menos de 10 km de este punto.")
+                else:
+                    cam_name = nearest.get("camera_name") or nearest.get("camera_id")
+                    cam_road = nearest.get("road") or "-"
+                    dist_km = nearest.get("distance_km")
+                    st.caption(
+                        f"**{cam_name}** · Carretera `{cam_road}` · "
+                        f"Distancia al incidente: **{dist_km:.2f} km**"
+                    )
+                    img_url = str(nearest["url_image"])
+                    try:
+                        img_resp = requests.get(img_url, timeout=8)
+                        img_resp.raise_for_status()
+                        cv = extract_camera_cv_features(img_resp.content)
+                        c_img, c_met = st.columns([2, 1])
+                        c_img.image(img_resp.content, caption=img_url, width="stretch")
+                        c_met.metric("Luminosidad", f"{cv['cam_brightness_mean']:.0f} / 255")
+                        c_met.metric(
+                            "Visibilidad / Niebla", f"{cv['cam_fog_visibility_score']:.2f}"
+                        )
+                        c_met.metric("Ocupación visual", f"{cv['cam_road_clutter_score']:.2f}")
+                        c_met.metric("Densidad bordes", f"{cv['cam_edge_density']:.3f}")
+                        c_met.metric("Contraste", f"{cv['cam_contrast_std']:.1f}")
+                    except Exception as cam_exc:
+                        st.warning(
+                            f"Cámara localizada ({img_url}), pero sin imagen activa: {cam_exc}"
+                        )
 
 with tab_obs:
     st.subheader("Estado reciente del Data Warehouse, Predicciones y Drift (Evidently)")

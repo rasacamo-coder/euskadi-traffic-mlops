@@ -9,6 +9,7 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.pipeline import Pipeline
 
 from traffic_mlops.features.preprocessing import build_preprocessor, extract_features
+from traffic_mlops.serving import app as serving_app_module
 from traffic_mlops.serving.app import app, serving_state
 
 
@@ -77,6 +78,7 @@ def test_health_and_predict_endpoints(monkeypatch) -> None:
         "hour": 8,
         "day_of_week": 1,
         "month": 12,
+        "enrich_from_feature_store": False,
     }
     pred_resp = client.post("/predict", json=payload)
     assert pred_resp.status_code == 200
@@ -85,7 +87,42 @@ def test_health_and_predict_endpoints(monkeypatch) -> None:
     assert 0.0 <= body["confidence"] <= 1.0
     assert len(logged) == 1
 
+    # Also test payload with explicit v2 multimodal features
+    v2_payload = {
+        **payload,
+        "temp_c": 1.5,
+        "precip_mm": 6.2,
+        "wind_gust_kmh": 48.0,
+        "flow_vehicles_15m": 180.0,
+        "flow_speed_avg": 54.0,
+    }
+    v2_resp = client.post("/predict", json=v2_payload)
+    assert v2_resp.status_code == 200
+
     batch_resp = client.post("/predict/batch", json={"incidences": [payload, payload]})
     assert batch_resp.status_code == 200
     assert batch_resp.json()["count"] == 2
-    assert len(logged) == 3
+    assert len(logged) == 4
+
+    # Test GET /cameras/nearest with mocked catalog
+    mock_cams = pd.DataFrame(
+        [
+            {
+                "camera_id": "2_77",
+                "camera_name": "CCTV 300 - Kukularra",
+                "road": "BI-637",
+                "kilometer": 8.5,
+                "province": "BIZKAIA",
+                "url_image": "http://www.bizkaimove.com/camaras/cam1.jpg",
+                "latitude": 43.270,
+                "longitude": -2.940,
+            }
+        ]
+    )
+    monkeypatch.setattr(serving_app_module, "_load_cameras_catalog", lambda: mock_cams)
+    cam_resp = client.get("/cameras/nearest?lat=43.263&lon=-2.935&max_km=5.0")
+    assert cam_resp.status_code == 200
+    cam_json = cam_resp.json()
+    assert cam_json["found"] is True
+    assert cam_json["camera_id"] == "2_77"
+    assert cam_json["distance_km"] < 2.0

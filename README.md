@@ -17,7 +17,7 @@ La variable objetivo no es arbitraria: proviene del campo oficial **`incidenceLe
 | 🟠 **`MEDIA`** | `Amarillo` *(o `Precaución` / `Cadenas`)* | Circulación condicionada o irregular: retenciones puntuales, estrechamiento/corte parcial de carriles o restricciones parciales (p. ej., a vehículos pesados). |
 | 🔴 **`ALTA`** | `Rojo`, `Negro` *(o `Cerrado` / `Cortado`)* | Circulación muy difícil, retenciones prolongadas, uso obligatorio de cadenas o **corte total** de la vía por accidente grave o temporal extremo. |
 
-> **¿En qué se basan los operadores del CGTE?** En la sala de control asignan el color combinando señales en tiempo real que no viajan dentro del JSON de `/incidences`: **cámaras de tráfico**, **sensores de aforo/velocidad**, **partes de patrullas de la Ertzaintza** sobre el terreno y **meteorología local (Euskalmet)**. Por eso el modelo tabular actual alcanza un techo natural cercano a `ROC-AUC ~0.72–0.74` usando solo la ficha de la incidencia; consulta [docs/ROADMAP_V2.md](docs/ROADMAP_V2.md) para el plan de enriquecimiento multimodal v2.
+> **¿En qué se basan los operadores del CGTE?** En la sala de control asignan el color combinando señales en tiempo real que no viajan dentro del JSON de `/incidences`: **cámaras de tráfico**, **sensores de aforo/velocidad**, **partes de patrullas de la Ertzaintza** sobre el terreno y **meteorología local (Euskalmet)**. Por eso el modelo base v1 alcanza un techo natural cercano a `ROC-AUC ~0.72–0.74` usando solo la ficha de la incidencia; el **MVP multimodal v2 ya implementado** incorpora flujos (`/meters` + `/flows`), meteorología (`Open-Meteo` / `Euskalmet JWT RS256`) y cámaras (`/cameras` con reproyección UTM `EPSG:25830` + extracción CV ligera en CPU) según el plan en [docs/ROADMAP_V2.md](docs/ROADMAP_V2.md).
 
 **Fuentes oficiales verificables:**
 - Portal oficial de Tráfico del Gobierno Vasco (*Trafikoa*): https://www.trafikoa.eus
@@ -60,14 +60,14 @@ flowchart LR
 
 | Capa | Tecnología | Puerto | Rol en la plataforma |
 | :--- | :--- | :---: | :--- |
-| **Orquestación** | Apache Airflow 2.10 (`LocalExecutor`) | `8080` | DAGs de ingesta diaria/backfill paralelo, entrenamiento con política sin fuga y monitorización de drift |
+| **Orquestación** | Apache Airflow 2.10 (`LocalExecutor`) | `8080` | 4 DAGs: ingesta diaria/backfill paralelo, enriquecimiento multimodal (`@hourly`), entrenamiento sin fuga y monitorización de drift |
 | **Infraestructura** | Docker Compose / Docker Desktop | — | Despliegue reproducible multi-servicio con healthchecks y volúmenes persistentes |
-| **Data Lake** | MinIO (S3) | `9000` / `9001` | Buckets `raw-traffic` (JSON crudo), `mlflow-artifacts` (modelos) y `evidently-reports` (HTML) |
-| **Data Warehouse** | PostgreSQL 16 (Multi-DB) | `5432` | Bases `traffic_dw` (`dw.*`, `monitoring.*`), `mlflow` y `airflow` |
-| **Entrenamiento** | `scikit-learn` | — | Pipelines (`ColumnTransformer` + `LogisticRegression`, `RandomForest`, `HistGradientBoosting`) con **Walk-Forward CV** |
+| **Data Lake** | MinIO (S3) | `9000` / `9001` | Buckets `raw-traffic`, `mlflow-artifacts`, `evidently-reports` y `camera-snapshots` |
+| **Data Warehouse** | PostgreSQL 16 (Multi-DB) | `5432` | Bases `traffic_dw` (`dw.*` + Feature Store v2, `monitoring.*`), `mlflow` y `airflow` |
+| **Entrenamiento** | `scikit-learn` + `Pillow`/`SciPy`/`pyproj` | — | Pipelines (`ColumnTransformer` + `LogisticRegression`, `RandomForest`, `HistGradientBoosting`) con **Walk-Forward CV** y features multimodales |
 | **Model Tracking** | MLflow Tracking & Model Registry | `5000` | Comparativa de experimentos, versionado en MinIO y promoción automática de `@champion` |
-| **Serving** | FastAPI + Uvicorn | `8000` | API REST (`/health`, `/model-info`, `/predict`, `/predict/batch`, `/reload-model`) + logs a Postgres |
-| **Frontend** | Streamlit + Plotly | `8501` | Simulador interactivo, mapa de Euskadi en tiempo real con comparativa Oficial vs Predicho y visor de Evidently |
+| **Serving** | FastAPI + Uvicorn | `8000` | API REST (`/health`, `/model-info`, `/predict`, `/predict/batch`, `/reload-model`, `/cameras/nearest`) + Feature Store online |
+| **Frontend** | Streamlit + Plotly | `8501` | Simulador con contexto clima/flujo, mapa de Euskadi, **visor de cámara cercana + CV en CPU** y reportes Evidently |
 | **Monitorización** | Evidently + Grafana | `3000` | Detección estadística de *Data Drift* (K-S, Chi-cuadrado) y dashboard aprovisionado como código |
 | **CI/CD** | GitHub Actions | — | `ci.yml` (`ruff`, `pytest`, `docker compose config`, build) y `cd.yml` (publicación en GHCR + smoke test) |
 
@@ -91,7 +91,7 @@ Comparativa de candidatos con `cv_f1_macro_mean` (Walk-Forward CV), `f1_macro`, 
 ![MLflow Experimentos y Modelos](docs/screenshots/03_mlflow_experiments.png)
 
 ### 4. Orquestación Automatizada de Pipelines (Apache Airflow)
-Tres DAGs desacoplados e idempotentes: ingesta diaria/backfill (`@daily`), entrenamiento y *Quality Gate* (`@weekly`) y vigilancia de drift con Evidently (`@daily`).
+Cuatro DAGs desacoplados e idempotentes: ingesta diaria/backfill (`@daily`), enriquecimiento multimodal (`04_ingest_multimodal_enrichment`, `@hourly`), entrenamiento y *Quality Gate* (`@weekly`) y vigilancia de drift con Evidently (`@daily`).
 
 ![Apache Airflow DAGs](docs/screenshots/04_airflow_dags.png)
 
