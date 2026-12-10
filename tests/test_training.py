@@ -1,11 +1,11 @@
-"""Tests for model training, candidate comparison, and champion/challenger gate."""
+"""Tests for model training, Walk-Forward CV, and 3-rule zero-leakage promotion policy."""
 
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 
-from traffic_mlops.training.evaluate import should_promote_champion
+from traffic_mlops.training.evaluate import decide_champion_promotion, should_promote_champion
 from traffic_mlops.training.train import train_and_register
 
 
@@ -17,7 +17,6 @@ def _make_synthetic_dataset(n: int = 120, seed: int = 42) -> pd.DataFrame:
     roads = rng.choice(["A-8", "AP-8", "N-1", "AP-1", "BI-636"], size=n)
     hours = rng.integers(0, 24, size=n)
 
-    # Create learnable signal for severity
     labels = []
     for inc_type, hour in zip(types, hours, strict=False):
         if inc_type == "Accidente" and 7 <= hour <= 20:
@@ -27,6 +26,7 @@ def _make_synthetic_dataset(n: int = 120, seed: int = 42) -> pd.DataFrame:
         else:
             labels.append("BAJA")
 
+    dates = pd.date_range("2026-10-01", periods=n, freq="6h", tz="UTC")
     return pd.DataFrame(
         {
             "incidence_type": types,
@@ -38,7 +38,8 @@ def _make_synthetic_dataset(n: int = 120, seed: int = 42) -> pd.DataFrame:
             "longitude": rng.uniform(-3.1, -1.8, size=n),
             "pk_start": rng.uniform(0, 140, size=n),
             "pk_end": rng.uniform(0, 145, size=n),
-            "start_date": pd.date_range("2026-10-01", periods=n, freq="6h", tz="UTC"),
+            "start_date": dates,
+            "raw_date": dates.date,
             "severity_label": labels,
         }
     )
@@ -49,6 +50,75 @@ def test_should_promote_champion_gate() -> None:
     assert should_promote_champion(0.75, 0.72) is True
     assert should_promote_champion(0.71, 0.72) is False
     assert should_promote_champion(0.74, 0.72, min_improvement=0.05) is False
+
+
+def test_3_rule_promotion_policy_quality_floor() -> None:
+    decision = decide_champion_promotion(
+        candidate_holdout_f1=0.35,
+        candidate_holdout_bal_acc=0.40,
+        candidate_cv_f1=0.38,
+        has_existing_champion=False,
+    )
+    assert decision.promote is False
+    assert decision.strategy == "quality_floor"
+
+
+def test_3_rule_promotion_policy_zero_leakage_future_duel() -> None:
+    win = decide_champion_promotion(
+        candidate_holdout_f1=0.60,
+        candidate_holdout_bal_acc=0.62,
+        candidate_cv_f1=0.59,
+        has_existing_champion=True,
+        champion_clean_future_f1=0.58,
+        candidate_clean_future_f1=0.63,
+    )
+    assert win.promote is True
+    assert win.strategy == "zero_leakage_future_holdout"
+
+    loss = decide_champion_promotion(
+        candidate_holdout_f1=0.60,
+        candidate_holdout_bal_acc=0.62,
+        candidate_cv_f1=0.59,
+        has_existing_champion=True,
+        champion_clean_future_f1=0.66,
+        candidate_clean_future_f1=0.63,
+    )
+    assert loss.promote is False
+    assert loss.strategy == "zero_leakage_future_holdout"
+
+
+def test_3_rule_promotion_policy_walk_forward_cv() -> None:
+    # Legacy champion without CV should yield to validated Walk-Forward model
+    legacy = decide_champion_promotion(
+        candidate_holdout_f1=0.58,
+        candidate_holdout_bal_acc=0.56,
+        candidate_cv_f1=0.59,
+        has_existing_champion=True,
+        champion_cv_f1=None,
+    )
+    assert legacy.promote is True
+    assert legacy.strategy == "walk_forward_cv"
+
+    # When both have CV, challenger must beat champion CV
+    better = decide_champion_promotion(
+        candidate_holdout_f1=0.60,
+        candidate_holdout_bal_acc=0.59,
+        candidate_cv_f1=0.62,
+        has_existing_champion=True,
+        champion_cv_f1=0.58,
+    )
+    assert better.promote is True
+    assert better.strategy == "walk_forward_cv"
+
+    worse = decide_champion_promotion(
+        candidate_holdout_f1=0.60,
+        candidate_holdout_bal_acc=0.59,
+        candidate_cv_f1=0.55,
+        has_existing_champion=True,
+        champion_cv_f1=0.58,
+    )
+    assert worse.promote is False
+    assert worse.strategy == "walk_forward_cv"
 
 
 def test_train_and_register_offline_trains_all_candidates() -> None:
@@ -62,4 +132,4 @@ def test_train_and_register_offline_trains_all_candidates() -> None:
     assert len(outcome["all_candidates"]) == 3
     assert 0.0 <= outcome["best_metrics"]["f1_macro"] <= 1.0
     assert "cv_f1_macro_mean" in outcome["best_metrics"]
-    assert outcome["champion_eval_strategy"] == "same_holdout_apples_to_apples"
+    assert outcome["train_date_range"][0] is not None

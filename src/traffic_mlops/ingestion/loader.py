@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from typing import Any
 
@@ -149,21 +151,68 @@ class TrafficDataLoader:
             "s3_uri": s3_uri,
         }
 
+    def get_existing_dates(self) -> set[date]:
+        """Return calendar dates already present in dw.traffic_incidences."""
+        query = text("SELECT DISTINCT raw_date FROM dw.traffic_incidences")
+        with self.engine.connect() as conn:
+            return {row[0] for row in conn.execute(query).fetchall() if row[0] is not None}
+
     def backfill_last_n_days(
         self,
         days: int = 14,
         end_date: date | None = None,
         max_pages_per_day: int | None = 15,
+        workers: int = 4,
+        skip_existing_days: bool = False,
     ) -> list[dict[str, Any]]:
-        """Backfill the last N days of traffic incidences into MinIO & PostgreSQL."""
+        """Backfill the last N days into MinIO & PostgreSQL with gentle concurrency."""
         end = end_date or date.today()
         start = end - timedelta(days=max(days - 1, 0))
-        client = EuskadiTrafficClient()
+        target_dates = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+
+        if skip_existing_days:
+            existing = self.get_existing_dates()
+            skipped = [d for d in target_dates if d in existing]
+            target_dates = [d for d in target_dates if d not in existing]
+            logger.info(
+                "Skipping %s dates already present in PostgreSQL; %s dates remaining.",
+                len(skipped),
+                len(target_dates),
+            )
+
+        if not target_dates:
+            return []
+
+        if workers <= 1 or len(target_dates) == 1:
+            client = EuskadiTrafficClient()
+            return [
+                self.ingest_date(d, client=client, max_pages=max_pages_per_day)
+                for d in target_dates
+            ]
+
+        self.ensure_bucket(self.settings.minio_bucket_raw)
+        db_lock = threading.Lock()
         summaries: list[dict[str, Any]] = []
-        current = start
-        while current <= end:
-            summaries.append(self.ingest_date(current, client=client, max_pages=max_pages_per_day))
-            current += timedelta(days=1)
+
+        def _process_one(d: date) -> dict[str, Any]:
+            api_client = EuskadiTrafficClient()
+            records = api_client.fetch_incidences_by_date(d, max_pages=max_pages_per_day)
+            s3_uri = self.upload_raw_json(d, records)
+            with db_lock:
+                upserted = self.upsert_incidences(d, records)
+            return {
+                "date": d.isoformat(),
+                "fetched": len(records),
+                "upserted": upserted,
+                "s3_uri": s3_uri,
+            }
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_process_one, d): d for d in target_dates}
+            for future in as_completed(futures):
+                summaries.append(future.result())
+
+        summaries.sort(key=lambda item: item["date"])
         return summaries
 
     def load_labeled_dataframe(

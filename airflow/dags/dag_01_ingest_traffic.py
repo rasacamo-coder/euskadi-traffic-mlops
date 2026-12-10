@@ -25,9 +25,9 @@ logger = logging.getLogger(__name__)
             1,
             type="integer",
             minimum=1,
-            maximum=90,
+            maximum=730,
             description=(
-                "Number of days ending on logical date to ingest (e.g. 14 for initial backfill)."
+                "Number of days ending on logical date to ingest (e.g. 365 for 1-year backfill)."
             ),
         ),
         "max_pages_per_day": Param(
@@ -36,6 +36,18 @@ logger = logging.getLogger(__name__)
             minimum=1,
             maximum=50,
             description="Max paginated API pages per day (20 records/page).",
+        ),
+        "workers": Param(
+            4,
+            type="integer",
+            minimum=1,
+            maximum=8,
+            description="Parallel HTTP workers for multi-day backfills.",
+        ),
+        "skip_existing_days": Param(
+            False,
+            type="boolean",
+            description="Skip dates already present in PostgreSQL during large backfills.",
         ),
     },
     default_args={
@@ -52,6 +64,8 @@ def ingest_traffic_euskadi_dag() -> None:
         params = context["params"]
         backfill_days = int(params.get("backfill_days", 1))
         max_pages = int(params.get("max_pages_per_day", 15))
+        workers = int(params.get("workers", 4))
+        skip_existing = bool(params.get("skip_existing_days", False))
         ds = context.get("ds")
         end_dt = date.fromisoformat(ds) if ds else date.today()
 
@@ -61,6 +75,8 @@ def ingest_traffic_euskadi_dag() -> None:
                 days=backfill_days,
                 end_date=end_dt,
                 max_pages_per_day=max_pages,
+                workers=workers,
+                skip_existing_days=skip_existing,
             )
         else:
             summaries = [loader.ingest_date(end_dt, max_pages=max_pages)]
@@ -84,11 +100,11 @@ def ingest_traffic_euskadi_dag() -> None:
         from traffic_mlops.ingestion.loader import TrafficDataLoader
 
         loader = TrafficDataLoader()
-        df = loader.load_labeled_dataframe(lookback_days=90)
+        df = loader.load_labeled_dataframe(lookback_days=365)
         class_dist = df["severity_label"].value_counts().to_dict() if not df.empty else {}
         result = {
             **summary,
-            "labeled_rows_90d": int(len(df)),
+            "labeled_rows_365d": int(len(df)),
             "class_distribution": class_dist,
         }
         logger.info("Warehouse validation: %s", result)

@@ -24,10 +24,10 @@ logger = logging.getLogger(__name__)
     tags=["mlops", "training", "mlflow", "scikit-learn"],
     params={
         "lookback_days": Param(
-            60,
+            365,
             type="integer",
             minimum=7,
-            maximum=365,
+            maximum=730,
             description="Number of days of warehouse data to use for training.",
         ),
         "min_improvement": Param(
