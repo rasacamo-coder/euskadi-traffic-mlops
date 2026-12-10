@@ -181,3 +181,63 @@ def test_euskalmet_jwt_rs256_generation() -> None:
     assert decoded["iss"] == "traffic-mlops-test"
     assert decoded["version"] == "1.0.0"
     assert decoded["email"] == "mlops@euskadi.local"
+
+
+def test_align_features_for_model_v1_v2_compat() -> None:
+    import numpy as np
+
+    from traffic_mlops.serving.model_loader import align_features_for_model
+
+    class DummyV1Model:
+        feature_names_in_ = np.array(["a", "b"])
+
+    class DummyV2Model:
+        feature_names_in_ = np.array(["a", "b", "c"])
+
+    df_v2 = pd.DataFrame([{"a": 1.0, "b": 2.0, "c": 3.0}])
+    aligned_v1 = align_features_for_model(DummyV1Model(), df_v2)
+    assert list(aligned_v1.columns) == ["a", "b"]
+
+    df_v1 = pd.DataFrame([{"a": 1.0, "b": 2.0}])
+    aligned_v2 = align_features_for_model(DummyV2Model(), df_v1)
+    assert list(aligned_v2.columns) == ["a", "b", "c"]
+    assert np.isnan(aligned_v2.loc[0, "c"])
+
+
+def test_find_nearest_cameras_prioritizes_live_sources() -> None:
+    from traffic_mlops.vision.camera_cv import find_nearest_cameras
+
+    cams = pd.DataFrame(
+        [
+            {
+                "camera_id": "5_1",
+                "source_id": "5",
+                "latitude": 43.263,
+                "longitude": -2.935,
+                "url_image": "https://www.bilbao.eus/camarastrafico/codec0001/snap_c1.jpg",
+            },
+            {
+                "camera_id": "2_77",
+                "source_id": "2",
+                "latitude": 43.275,
+                "longitude": -2.945,
+                "url_image": "http://www.bizkaimove.com/camaras/cam1.jpg",
+            },
+            {
+                "camera_id": "2_far",
+                "source_id": "2",
+                "latitude": 43.800,
+                "longitude": -2.935,
+                "url_image": "http://www.bizkaimove.com/camaras/cam99.jpg",
+            },
+        ]
+    )
+    results = find_nearest_cameras(
+        lat=43.263,
+        lon=-2.935,
+        cameras_df=cams,
+        max_km=10.0,
+        require_image=True,
+        prioritize_live_sources=True,
+    )
+    assert [r["camera_id"] for r in results] == ["2_77", "5_1"]

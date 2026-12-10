@@ -32,6 +32,7 @@ from traffic_mlops.features.preprocessing import (
 )
 from traffic_mlops.ingestion.enrichment_loader import EnrichmentLoader
 from traffic_mlops.ingestion.loader import TrafficDataLoader
+from traffic_mlops.serving.model_loader import align_features_for_model
 from traffic_mlops.training.evaluate import (
     build_evaluation_summary,
     compute_classification_metrics,
@@ -219,8 +220,12 @@ def _inspect_current_champion(
             X_future = X_val.loc[future_mask]
             y_future = y_val.loc[future_mask]
             champion_model = mlflow.sklearn.load_model(f"models:/{model_name}@{alias}")
-            champ_preds = champion_model.predict(X_future)
-            cand_preds = candidate_pipeline.predict(X_future)
+            champ_preds = champion_model.predict(
+                align_features_for_model(champion_model, X_future)
+            )
+            cand_preds = candidate_pipeline.predict(
+                align_features_for_model(candidate_pipeline, X_future)
+            )
             champion_clean_future_f1 = compute_classification_metrics(y_future, champ_preds)[
                 "f1_macro"
             ]

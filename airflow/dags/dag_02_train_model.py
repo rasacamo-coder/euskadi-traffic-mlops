@@ -72,7 +72,7 @@ def train_and_register_model_dag() -> None:
         logger.info("Training outcome: %s", outcome)
         return outcome
 
-    @task
+    @task(multiple_outputs=False)
     def reload_serving_api(outcome: dict[str, Any]) -> dict[str, Any]:
         import requests
 

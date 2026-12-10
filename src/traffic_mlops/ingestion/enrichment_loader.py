@@ -598,12 +598,11 @@ class EnrichmentLoader:
             """
             SELECT camera_id, url_image
             FROM dw.traffic_cameras
-            WHERE url_image IS NOT NULL AND url_image LIKE 'http%%'
+            WHERE url_image IS NOT NULL AND url_image LIKE :url_prefix
               AND latitude IS NOT NULL AND longitude IS NOT NULL
-            ORDER BY camera_id
-            LIMIT :limit
+            ORDER BY CASE source_id WHEN '2' THEN 0 WHEN '6' THEN 1 ELSE 2 END, camera_id
             """,
-            {"limit": int(limit)},
+            {"url_prefix": "http%"},
         )
         if cams.empty:
             return 0
@@ -614,11 +613,16 @@ class EnrichmentLoader:
         now_ts = datetime.now(UTC)
         inserted_rows: list[dict[str, Any]] = []
         for _, cam in cams.iterrows():
+            if len(inserted_rows) >= int(limit):
+                break
             cam_id = str(cam["camera_id"])
             url = str(cam["url_image"])
             try:
                 resp = requests.get(url, timeout=8)
                 resp.raise_for_status()
+                content_type = str(resp.headers.get("Content-Type") or "").lower()
+                if "image/" not in content_type:
+                    continue
                 feats = extract_camera_cv_features(resp.content)
                 s3_uri: str | None = None
                 if save_to_minio:

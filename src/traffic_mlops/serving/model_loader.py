@@ -9,6 +9,7 @@ from typing import Any
 
 import mlflow
 import mlflow.sklearn
+import numpy as np
 import pandas as pd
 from mlflow.tracking import MlflowClient
 from sqlalchemy import create_engine, text
@@ -105,19 +106,34 @@ class ServingState:
             logger.warning("Failed to log predictions to PostgreSQL: %s", exc)
 
 
+def align_features_for_model(model: Any, features_df: pd.DataFrame) -> pd.DataFrame:
+    """Align feature columns to a model's expected schema (v1<->v2 compatibility)."""
+    expected_cols = getattr(model, "feature_names_in_", None)
+    if expected_cols is None:
+        return features_df
+
+    expected_list = [str(col) for col in expected_cols]
+    aligned = features_df.copy()
+    for col in expected_list:
+        if col not in aligned.columns:
+            aligned[col] = np.nan
+    return aligned[expected_list]
+
+
 def predict_dataframe(
     model: Any,
     features_df: pd.DataFrame,
 ) -> tuple[list[str], list[dict[str, float]], list[float]]:
     """Run prediction and class probability extraction on an engineered feature DataFrame."""
-    preds = [str(p) for p in model.predict(features_df)]
+    aligned_df = align_features_for_model(model, features_df)
+    preds = [str(p) for p in model.predict(aligned_df)]
     classes = [str(c) for c in getattr(model, "classes_", sorted(set(preds)))]
 
     probas_list: list[dict[str, float]] = []
     confidences: list[float] = []
 
     if hasattr(model, "predict_proba"):
-        raw_probas = model.predict_proba(features_df)
+        raw_probas = model.predict_proba(aligned_df)
         for row_probs in raw_probas:
             prob_map = {cls: round(float(p), 4) for cls, p in zip(classes, row_probs, strict=False)}
             probas_list.append(prob_map)

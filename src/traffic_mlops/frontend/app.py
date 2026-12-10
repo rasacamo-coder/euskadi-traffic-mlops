@@ -22,7 +22,7 @@ from traffic_mlops.features.preprocessing import (
 )
 from traffic_mlops.ingestion.api_client import EuskadiTrafficClient
 from traffic_mlops.ingestion.enrichment_loader import EnrichmentLoader, normalize_camera_record
-from traffic_mlops.vision.camera_cv import extract_camera_cv_features, find_nearest_camera
+from traffic_mlops.vision.camera_cv import extract_camera_cv_features, find_nearest_cameras
 
 st.set_page_config(
     page_title="Euskadi Traffic MLOps",
@@ -529,40 +529,52 @@ with tab_live:
                     ),
                 )
                 sel = options.loc[selected_idx]
-                nearest = find_nearest_camera(
+                candidates = find_nearest_cameras(
                     float(sel["lat"]),
                     float(sel["lon"]),
                     cams_df,
-                    max_km=10.0,
+                    max_km=15.0,
                     require_image=True,
+                    max_candidates=10,
+                    prioritize_live_sources=True,
                 )
-                if not nearest:
-                    st.info("No hay cámaras con imagen en directo a menos de 10 km de este punto.")
+                if not candidates:
+                    st.info("No hay cámaras con imagen en directo a menos de 15 km de este punto.")
                 else:
-                    cam_name = nearest.get("camera_name") or nearest.get("camera_id")
-                    cam_road = nearest.get("road") or "-"
-                    dist_km = nearest.get("distance_km")
-                    st.caption(
-                        f"**{cam_name}** · Carretera `{cam_road}` · "
-                        f"Distancia al incidente: **{dist_km:.2f} km**"
-                    )
-                    img_url = str(nearest["url_image"])
-                    try:
-                        img_resp = requests.get(img_url, timeout=8)
-                        img_resp.raise_for_status()
-                        cv = extract_camera_cv_features(img_resp.content)
-                        c_img, c_met = st.columns([2, 1])
-                        c_img.image(img_resp.content, caption=img_url, width="stretch")
-                        c_met.metric("Luminosidad", f"{cv['cam_brightness_mean']:.0f} / 255")
-                        c_met.metric(
-                            "Visibilidad / Niebla", f"{cv['cam_fog_visibility_score']:.2f}"
-                        )
-                        c_met.metric("Ocupación visual", f"{cv['cam_road_clutter_score']:.2f}")
-                        c_met.metric("Densidad bordes", f"{cv['cam_edge_density']:.3f}")
-                        c_met.metric("Contraste", f"{cv['cam_contrast_std']:.1f}")
-                    except Exception as cam_exc:
+                    shown = False
+                    for nearest in candidates:
+                        img_url = str(nearest["url_image"])
+                        try:
+                            img_resp = requests.get(img_url, timeout=5)
+                            img_resp.raise_for_status()
+                            ctype = str(img_resp.headers.get("Content-Type") or "").lower()
+                            if "image/" not in ctype:
+                                continue
+                            cv = extract_camera_cv_features(img_resp.content)
+                            cam_name = nearest.get("camera_name") or nearest.get("camera_id")
+                            cam_road = nearest.get("road") or "-"
+                            dist_km = nearest.get("distance_km")
+                            st.caption(
+                                f"**{cam_name}** · Carretera `{cam_road}` · "
+                                f"Distancia al incidente: **{dist_km:.2f} km**"
+                            )
+                            c_img, c_met = st.columns([2, 1])
+                            c_img.image(img_resp.content, caption=img_url, width="stretch")
+                            c_met.metric("Luminosidad", f"{cv['cam_brightness_mean']:.0f} / 255")
+                            c_met.metric(
+                                "Visibilidad / Niebla", f"{cv['cam_fog_visibility_score']:.2f}"
+                            )
+                            c_met.metric("Ocupación visual", f"{cv['cam_road_clutter_score']:.2f}")
+                            c_met.metric("Densidad bordes", f"{cv['cam_edge_density']:.3f}")
+                            c_met.metric("Contraste", f"{cv['cam_contrast_std']:.1f}")
+                            shown = True
+                            break
+                        except Exception:
+                            continue
+                    if not shown:
+                        first_url = candidates[0].get("url_image")
                         st.warning(
-                            f"Cámara localizada ({img_url}), pero sin imagen activa: {cam_exc}"
+                            f"Cámara localizada ({first_url}), pero sin imagen activa ahora."
                         )
 
 with tab_obs:

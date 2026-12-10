@@ -69,6 +69,42 @@ def extract_camera_cv_features(image_bytes: bytes) -> dict[str, float | int]:
     }
 
 
+_LIVE_SOURCE_PRIORITY = {"2": 0, "6": 1}
+
+
+def find_nearest_cameras(
+    lat: float,
+    lon: float,
+    cameras_df: pd.DataFrame,
+    max_km: float = 5.0,
+    require_image: bool = True,
+    max_candidates: int = 20,
+    prioritize_live_sources: bool = False,
+) -> list[dict[str, Any]]:
+    """Return ordered metadata and distance of cameras within `max_km`."""
+    if cameras_df.empty or pd.isna(lat) or pd.isna(lon):
+        return []
+
+    df = cameras_df.dropna(subset=["latitude", "longitude"]).copy()
+    if require_image and "url_image" in df.columns:
+        df = df[df["url_image"].fillna("").astype(str).str.startswith("http")]
+    if df.empty:
+        return []
+
+    matches: list[tuple[tuple[int, float], dict[str, Any]]] = []
+    for _, row in df.iterrows():
+        dist = haversine_km(float(lat), float(lon), float(row["latitude"]), float(row["longitude"]))
+        if dist <= max_km:
+            item = row.to_dict()
+            item["distance_km"] = round(dist, 3)
+            src = str(item.get("source_id") or "")
+            rank = _LIVE_SOURCE_PRIORITY.get(src, 2) if prioritize_live_sources else 0
+            matches.append(((rank, dist), item))
+
+    matches.sort(key=lambda pair: pair[0])
+    return [item for _, item in matches[:max_candidates]]
+
+
 def find_nearest_camera(
     lat: float,
     lon: float,
@@ -77,25 +113,13 @@ def find_nearest_camera(
     require_image: bool = True,
 ) -> dict[str, Any] | None:
     """Return metadata and distance of the closest valid camera within `max_km`."""
-    if cameras_df.empty or pd.isna(lat) or pd.isna(lon):
-        return None
-
-    df = cameras_df.dropna(subset=["latitude", "longitude"]).copy()
-    if require_image and "url_image" in df.columns:
-        df = df[df["url_image"].fillna("").astype(str).str.startswith("http")]
-    if df.empty:
-        return None
-
-    best_row: dict[str, Any] | None = None
-    best_dist = float("inf")
-    for _, row in df.iterrows():
-        dist = haversine_km(float(lat), float(lon), float(row["latitude"]), float(row["longitude"]))
-        if dist < best_dist:
-            best_dist = dist
-            best_row = row.to_dict()
-
-    if best_row is None or best_dist > max_km:
-        return None
-
-    best_row["distance_km"] = round(best_dist, 3)
-    return best_row
+    candidates = find_nearest_cameras(
+        lat=lat,
+        lon=lon,
+        cameras_df=cameras_df,
+        max_km=max_km,
+        require_image=require_image,
+        max_candidates=1,
+        prioritize_live_sources=False,
+    )
+    return candidates[0] if candidates else None

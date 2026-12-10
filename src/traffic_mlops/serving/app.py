@@ -28,7 +28,7 @@ from traffic_mlops.serving.schemas import (
     PredictionResponse,
     TrafficIncidenceInput,
 )
-from traffic_mlops.vision.camera_cv import extract_camera_cv_features, find_nearest_camera
+from traffic_mlops.vision.camera_cv import extract_camera_cv_features, find_nearest_cameras
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -232,18 +232,35 @@ def nearest_camera(
     analyze_image: bool = Query(default=False, description="Extraer métricas CV de la imagen"),
 ) -> NearestCameraResponse:
     cameras_df = _load_cameras_catalog()
-    cam = find_nearest_camera(lat=lat, lon=lon, cameras_df=cameras_df, max_km=max_km)
-    if not cam:
+    candidates = find_nearest_cameras(
+        lat=lat,
+        lon=lon,
+        cameras_df=cameras_df,
+        max_km=max_km,
+        require_image=True,
+        max_candidates=15 if analyze_image else 1,
+        prioritize_live_sources=analyze_image,
+    )
+    if not candidates:
         return NearestCameraResponse(found=False)
 
+    cam = candidates[0]
     cv_feats: dict[str, float | int] | None = None
-    if analyze_image and cam.get("url_image"):
-        try:
-            img_resp = requests.get(str(cam["url_image"]), timeout=8)
-            img_resp.raise_for_status()
-            cv_feats = extract_camera_cv_features(img_resp.content)
-        except Exception as exc:
-            logger.warning("Could not analyze camera image %s: %s", cam.get("url_image"), exc)
+    if analyze_image:
+        for candidate in candidates:
+            url = candidate.get("url_image")
+            if not url:
+                continue
+            try:
+                img_resp = requests.get(str(url), timeout=5)
+                img_resp.raise_for_status()
+                if "image/" not in str(img_resp.headers.get("Content-Type") or "").lower():
+                    continue
+                cv_feats = extract_camera_cv_features(img_resp.content)
+                cam = candidate
+                break
+            except Exception as exc:
+                logger.warning("Could not analyze camera image %s: %s", url, exc)
 
     return NearestCameraResponse(
         found=True,
