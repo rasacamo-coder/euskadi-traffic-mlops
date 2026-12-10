@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -82,6 +84,49 @@ class PredictionResponse(BaseModel):
     model_name: str
     model_version: str
     latency_ms: float
+    congestion_context: dict[str, Any] | None = None
+
+
+class CongestionInput(BaseModel):
+    """Input features to predict road speed (km/h) and congestion level for an active meter."""
+
+    meter_id: str = Field(..., min_length=1, description="ID del sensor activo (ej. 5_521)")
+    hour: int = Field(default=8, ge=0, le=23, description="Hora del día (0-23)")
+    day_of_week: int = Field(default=2, ge=0, le=6, description="Día (0=Lun..6=Dom)")
+    slot_start_min: int | None = Field(default=None, ge=0, le=1439)
+    temp_c: float | None = Field(default=12.0)
+    precip_mm: float | None = Field(default=0.0, ge=0.0)
+    precip_3h_mm: float | None = Field(default=0.0, ge=0.0)
+    wind_gust_kmh: float | None = Field(default=15.0, ge=0.0)
+
+
+class CongestionResponse(BaseModel):
+    meter_id: str
+    description: str | None = None
+    province: str | None = None
+    hour: int | None = None
+    predicted_speed_kmh: float
+    free_flow_speed_kmh: float
+    congestion_index: float
+    congestion_level: str
+    model_name: str
+    model_version: str
+
+
+class CongestionDayResponse(BaseModel):
+    meter_id: str
+    hourly: list[CongestionResponse]
+
+
+class ActiveMeterInfo(BaseModel):
+    meter_id: str
+    province: str | None = None
+    description: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    free_flow_speed_kmh: float | None = None
+    mean_speed_kmh: float | None = None
+    readings: int | None = None
 
 
 class BatchPredictionRequest(BaseModel):
@@ -110,6 +155,10 @@ class ModelInfoResponse(BaseModel):
     run_id: str | None
     metrics: dict[str, float]
     loaded_at: str | None
+    congestion_model_loaded: bool = False
+    congestion_model_name: str | None = None
+    congestion_model_version: str | None = None
+    congestion_metrics: dict[str, float] = Field(default_factory=dict)
 
 
 class NearestCameraResponse(BaseModel):

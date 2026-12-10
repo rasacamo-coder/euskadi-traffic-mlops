@@ -35,7 +35,14 @@ class Settings(BaseSettings):
     mlflow_tracking_uri: str = "http://localhost:5000"
     mlflow_experiment_name: str = "euskadi-traffic-severity"
     mlflow_model_name: str = "euskadi-traffic-severity"
+    mlflow_congestion_model_name: str = "euskadi-traffic-congestion"
     mlflow_model_alias: str = "champion"
+
+    # YOLOv8n ONNX Vision
+    yolo_model_path: str = ""
+    yolo_model_url: str = "https://huggingface.co/Kalray/yolov8/resolve/main/yolov8n.onnx"
+    yolo_conf_threshold: float = 0.25
+    yolo_iou_threshold: float = 0.45
 
     # Serving & External APIs
     api_base_url: str = "http://localhost:8000"

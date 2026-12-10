@@ -89,8 +89,10 @@ def ingest_multimodal_enrichment_dag() -> None:
         flow_pages = int(context["params"].get("flow_pages", 10))
         ds = context.get("ds")
         target_dt = date.fromisoformat(ds) if ds else date.today()
-        rows = EnrichmentLoader().ingest_flows_for_date(target_dt, max_pages=flow_pages)
-        return {"flow_rows": rows}
+        loader = EnrichmentLoader()
+        rows = loader.ingest_flows_for_date(target_dt, max_pages=flow_pages)
+        active_rows = loader.backfill_active_flows(days=1, end_date=target_dt, skip_existing=False)
+        return {"flow_rows": rows, "active_speed_rows": active_rows}
 
     @task(multiple_outputs=False)
     def capture_camera_cv(catalog_info: dict[str, int], **context: Any) -> dict[str, Any]:

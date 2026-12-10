@@ -126,3 +126,97 @@ def test_health_and_predict_endpoints(monkeypatch) -> None:
     assert cam_json["found"] is True
     assert cam_json["camera_id"] == "2_77"
     assert cam_json["distance_km"] < 2.0
+
+
+def test_congestion_endpoints_and_combined_prediction(monkeypatch) -> None:
+    from traffic_mlops.training.train_congestion import train_congestion_model
+
+    rng = np.random.default_rng(11)
+    n = 160
+    hours = rng.integers(0, 24, size=n)
+    speeds = np.clip(
+        42.0 - 15.0 * np.exp(-((hours - 8) ** 2) / 6.0) + rng.normal(0, 2.0, size=n), 5, 65
+    )
+    df = pd.DataFrame(
+        {
+            "meter_id": rng.choice(["5_521", "5_554"], size=n),
+            "flow_date": pd.date_range("2026-11-20", periods=n, freq="4h").date,
+            "slot_start_min": hours * 60,
+            "total_vehicles": rng.integers(50, 800, size=n),
+            "speed_avg": speeds,
+            "province": "BIZKAIA",
+            "description": "Corredor A-8",
+            "latitude": 43.263,
+            "longitude": -2.935,
+            "temp_c": rng.uniform(5, 16, size=n),
+            "precip_mm": rng.uniform(0, 4, size=n),
+            "precip_3h_mm": rng.uniform(0, 8, size=n),
+            "wind_gust_kmh": rng.uniform(5, 45, size=n),
+        }
+    )
+    outcome = train_congestion_model(df, use_mlflow=False, min_r2_floor=-1.0)
+    from sklearn.ensemble import RandomForestRegressor
+
+    from traffic_mlops.training.train_congestion import (
+        build_congestion_preprocessor,
+        extract_congestion_features,
+    )
+
+    profiles = outcome["meter_profiles"]
+    ff_map = {k: float(v["free_flow_speed_kmh"]) for k, v in profiles.items()}
+    pipe = Pipeline(
+        [
+            ("pre", build_congestion_preprocessor()),
+            ("reg", RandomForestRegressor(n_estimators=20, random_state=42)),
+        ]
+    )
+    pipe.fit(extract_congestion_features(df, ff_map), df["speed_avg"])
+
+    serving_state.model = _train_dummy_pipeline()
+    serving_state.model_version = "5"
+    serving_state.congestion_model = pipe
+    serving_state.congestion_version = "1"
+    serving_state.congestion_metrics = outcome["best_metrics"]
+    serving_state.meter_profiles = profiles
+    monkeypatch.setattr(serving_state, "log_predictions", lambda _rows: None)
+
+    client = TestClient(app)
+    meters_resp = client.get("/meters/active")
+    assert meters_resp.status_code == 200
+    assert len(meters_resp.json()) == 2
+
+    cong_resp = client.post(
+        "/predict/congestion",
+        json={"meter_id": "5_521", "hour": 8, "day_of_week": 2, "temp_c": 10.0},
+    )
+    assert cong_resp.status_code == 200
+    cj = cong_resp.json()
+    assert cj["predicted_speed_kmh"] > 0
+    assert cj["congestion_level"] in {"FLUIDO", "MODERADO", "CONGESTIONADO"}
+
+    day_resp = client.post("/predict/congestion/day", json={"meter_id": "5_521", "day_of_week": 2})
+    assert day_resp.status_code == 200
+    assert len(day_resp.json()["hourly"]) == 24
+
+    comb_resp = client.post(
+        "/predict",
+        json={
+            "incidence_type": "Accidente",
+            "cause": "Alcance",
+            "province": "BIZKAIA",
+            "road": "A-8",
+            "latitude": 43.263,
+            "longitude": -2.935,
+            "hour": 8,
+            "day_of_week": 2,
+            "month": 12,
+            "enrich_from_feature_store": False,
+        },
+    )
+    assert comb_resp.status_code == 200
+    assert comb_resp.json()["congestion_context"] is not None
+    assert comb_resp.json()["congestion_context"]["meter_id"] in {"5_521", "5_554"}
+
+    # Clean up congestion state so other tests stay isolated
+    serving_state.congestion_model = None
+    serving_state.meter_profiles = {}

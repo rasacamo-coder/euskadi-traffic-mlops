@@ -48,8 +48,11 @@ def _roi_luma(arr: np.ndarray) -> tuple[np.ndarray, int]:
     return luma, roi_top
 
 
-def extract_camera_cv_features(image_bytes: bytes) -> dict[str, float | int]:
-    """Extract lightweight, drift-monitorable traffic & visibility features on CPU (~10ms)."""
+def extract_camera_cv_features(
+    image_bytes: bytes,
+    use_yolo: bool = True,
+) -> dict[str, float | int]:
+    """Extract lightweight, drift-monitorable traffic & visibility features on CPU."""
     arr, orig_w, orig_h = _load_analysis_array(image_bytes)
     # Focus on the lower 65% road ROI to avoid sky/header overlays dominating stats
     luma, _ = _roi_luma(arr)
@@ -68,10 +71,10 @@ def extract_camera_cv_features(image_bytes: bytes) -> dict[str, float | int]:
     contrast_norm = min(1.0, contrast_std / 65.0)
     fog_visibility_score = round(0.6 * sharpness_norm + 0.4 * contrast_norm, 4)
 
-    # Bounded [0, 1] proxy for visual road occupancy/clutter from edges and local variance
+    # Fallback heuristic occupancy when YOLO is disabled/unavailable
     road_clutter_score = round(min(1.0, 0.7 * (edge_density / 0.45) + 0.3 * contrast_norm), 4)
 
-    return {
+    result: dict[str, float | int] = {
         "cam_brightness_mean": round(brightness_mean, 2),
         "cam_contrast_std": round(contrast_std, 2),
         "cam_edge_density": round(edge_density, 4),
@@ -80,6 +83,19 @@ def extract_camera_cv_features(image_bytes: bytes) -> dict[str, float | int]:
         "image_width": int(orig_w),
         "image_height": int(orig_h),
     }
+
+    if use_yolo:
+        from traffic_mlops.vision.yolo_detector import detect_vehicles
+
+        yolo_res = detect_vehicles(image_bytes)
+        if yolo_res.get("yolo_available"):
+            veh_count = int(yolo_res["vehicle_count"])
+            heavy_count = int(yolo_res["heavy_vehicles"])
+            result["cam_vehicle_count"] = veh_count
+            result["cam_heavy_vehicle_count"] = heavy_count
+            result["cam_road_clutter_score"] = round(min(1.0, veh_count / 15.0), 4)
+
+    return result
 
 
 def render_camera_analysis(image_bytes: bytes) -> dict[str, bytes]:
@@ -138,6 +154,18 @@ def describe_camera_features(feats: dict[str, Any]) -> dict[str, str]:
         vis = "Regular"
     else:
         vis = "Mala (posible niebla, lluvia o lente sucia)"
+
+    if "cam_vehicle_count" in feats:
+        veh = int(feats["cam_vehicle_count"])
+        if veh == 0:
+            traffic = "Sin vehículos detectados"
+        elif veh <= 5:
+            traffic = f"Fluido ({veh} vehículos)"
+        elif veh <= 14:
+            traffic = f"Moderado ({veh} vehículos)"
+        else:
+            traffic = f"Denso ({veh} vehículos)"
+        return {"luz": light, "visibilidad": vis, "actividad": traffic, "trafico": traffic}
 
     if clutter >= 0.7:
         activity = "Alta (muchos contornos en la calzada)"

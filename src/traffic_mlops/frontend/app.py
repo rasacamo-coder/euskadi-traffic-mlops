@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any
 
@@ -26,8 +27,8 @@ from traffic_mlops.vision.camera_cv import (
     describe_camera_features,
     extract_camera_cv_features,
     find_nearest_cameras,
-    render_camera_analysis,
 )
+from traffic_mlops.vision.yolo_detector import detect_vehicles, render_yolo_detections
 
 st.set_page_config(
     page_title="Euskadi Traffic MLOps",
@@ -98,6 +99,26 @@ def get_cameras_catalog() -> pd.DataFrame:
         return pd.DataFrame(cleaned).dropna(subset=["latitude", "longitude"])
     except Exception:
         return pd.DataFrame()
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def probe_camera_urls(urls: tuple[str, ...]) -> dict[str, bool]:
+    """Check in parallel (~1s) which camera image URLs currently serve live images."""
+
+    def _check(url: str) -> tuple[str, bool]:
+        try:
+            r = requests.head(url, timeout=4, allow_redirects=True)
+            ct = str(r.headers.get("Content-Type") or "").lower()
+            cl = int(r.headers.get("Content-Length") or 0)
+            return url, (r.status_code == 200 and "image/" in ct and cl > 1000)
+        except Exception:
+            return url, False
+
+    results: dict[str, bool] = {}
+    with ThreadPoolExecutor(max_workers=15) as pool:
+        for url, ok in pool.map(_check, urls):
+            results[url] = ok
+    return results
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -189,6 +210,13 @@ with st.sidebar:
             cols = st.columns(2)
             cols[0].metric("F1 Macro", f"{metrics.get('f1_macro', 0.0):.3f}")
             cols[1].metric("Bal. Acc.", f"{metrics.get('balanced_accuracy', 0.0):.3f}")
+        if model_info.get("congestion_model_loaded"):
+            c_ver = model_info.get("congestion_model_version")
+            c_met = model_info.get("congestion_metrics") or {}
+            st.caption(
+                f"Modelo velocidad/congestión: v{c_ver} "
+                f"(MAE {c_met.get('mae_kmh', 0.0):.1f} km/h · R² {c_met.get('r2', 0.0):.2f})"
+            )
 
     st.divider()
     st.subheader("Herramientas del Stack")
@@ -214,10 +242,10 @@ with st.expander("📌 Estado del proyecto en una frase (léeme primero)", expan
           (se ve en la barra lateral). Solo cambia si uno nuevo lo supera.
         - **El clima** (temperatura, lluvia, viento) **ya ayuda**: en una comparación justa sobre
           los mismos días mejora ligeramente las predicciones.
-        - **Las cámaras y los aforos** se están guardando cada hora, pero la API oficial no
-          ofrece su histórico, así que aún no hay datos suficientes para entrenar con ellos.
-          Mientras tanto puedes ver qué mide el módulo de visión en la pestaña
-          **📷 Cámaras en Directo**.
+        - **Las cámaras y los aforos:** la pestaña **📷 Cámaras YOLO** usa un detector ligero de
+          vehículos (`YOLOv8n` en CPU) y te deja hacer clic en cualquier cámara del mapa.
+          La pestaña **🚦 Velocidad & Congestión** predice la velocidad real (km/h) en
+          sensores activos y también enriquece el simulador de severidad.
         """
     )
 
@@ -248,11 +276,12 @@ with st.expander(
         """
     )
 
-tab_sim, tab_live, tab_cams, tab_obs = st.tabs(
+tab_sim, tab_live, tab_cams, tab_cong, tab_obs = st.tabs(
     [
         "🎯 Simulador de Incidencia",
         "🗺️ Tráfico en Tiempo Real",
-        "📷 Cámaras en Directo",
+        "📷 Cámaras YOLO",
+        "🚦 Velocidad & Congestión",
         "📊 Resumen MLOps & Drift",
     ]
 )
@@ -396,6 +425,28 @@ with tab_sim:
                     title="Probabilidad estimada por clase",
                 )
                 st.plotly_chart(fig, width="stretch")
+
+            cong_ctx = pred_resp.get("congestion_context")
+            if cong_ctx:
+                st.markdown(
+                    "##### 🚦 Contexto combinado: velocidad y congestión en el sensor cercano"
+                )
+                cc1, cc2, cc3, cc4 = st.columns(4)
+                cc1.metric(
+                    "Velocidad estimada",
+                    f"{cong_ctx.get('predicted_speed_kmh', 0):.1f} km/h",
+                )
+                cc2.metric(
+                    "Flujo libre (p90)",
+                    f"{cong_ctx.get('free_flow_speed_kmh', 0):.1f} km/h",
+                )
+                cc3.metric("Nivel congestión", str(cong_ctx.get("congestion_level", "-")))
+                cc4.metric(
+                    "Sensor más cercano",
+                    str(cong_ctx.get("meter_id", "-")),
+                    f"a {cong_ctx.get('distance_km', 0):.2f} km",
+                    delta_color="off",
+                )
 
 with tab_live:
     st.subheader("Incidencias actuales en Open Data Euskadi puntuadas con el modelo en producción")
@@ -610,7 +661,8 @@ with tab_live:
                             ctype = str(img_resp.headers.get("Content-Type") or "").lower()
                             if "image/" not in ctype:
                                 continue
-                            cv = extract_camera_cv_features(img_resp.content)
+                            yolo_res = detect_vehicles(img_resp.content)
+                            cv = extract_camera_cv_features(img_resp.content, use_yolo=False)
                             cam_name = nearest.get("camera_name") or nearest.get("camera_id")
                             cam_road = nearest.get("road") or "-"
                             dist_km = nearest.get("distance_km")
@@ -619,14 +671,27 @@ with tab_live:
                                 f"Distancia al incidente: **{dist_km:.2f} km**"
                             )
                             c_img, c_met = st.columns([2, 1])
-                            c_img.image(img_resp.content, caption=img_url, width="stretch")
+                            if yolo_res.get("yolo_available") and yolo_res.get("detections"):
+                                annotated_png = render_yolo_detections(
+                                    img_resp.content, yolo_res["detections"]
+                                )
+                                c_img.image(
+                                    annotated_png,
+                                    caption=f"YOLOv8n · {img_url}",
+                                    width="stretch",
+                                )
+                            else:
+                                c_img.image(img_resp.content, caption=img_url, width="stretch")
+                            c_met.metric(
+                                "Vehículos (YOLO)",
+                                f"{yolo_res.get('vehicle_count', 0)}",
+                                str(yolo_res.get("traffic_level", "-")),
+                                delta_color="off",
+                            )
                             c_met.metric("Luminosidad", f"{cv['cam_brightness_mean']:.0f} / 255")
                             c_met.metric(
                                 "Visibilidad / Niebla", f"{cv['cam_fog_visibility_score']:.2f}"
                             )
-                            c_met.metric("Ocupación visual", f"{cv['cam_road_clutter_score']:.2f}")
-                            c_met.metric("Densidad bordes", f"{cv['cam_edge_density']:.3f}")
-                            c_met.metric("Contraste", f"{cv['cam_contrast_std']:.1f}")
                             shown = True
                             break
                         except Exception:
@@ -638,16 +703,12 @@ with tab_live:
                         )
 
 with tab_cams:
-    st.subheader("📷 Cámaras de tráfico en directo y qué «ve» el módulo de visión")
+    st.subheader("📷 Cámaras en directo y detección real de vehículos (YOLOv8n en CPU)")
     st.markdown(
         """
-        **Qué hace este módulo:** descarga la foto actual de una cámara pública y mide la
-        imagen con fórmulas matemáticas sencillas (luz, nitidez y cantidad de contornos en la
-        carretera). Tarda unos 10 ms y no necesita GPU.
-
-        **Qué NO hace:** no reconoce ni cuenta coches, y no se entrena. Es una medición fija:
-        entra una foto y salen 5 números. Esos números se guardan cada hora (DAG 04 de Airflow)
-        para que el modelo de severidad pueda usarlos cuando haya suficiente historial.
+        Haz **clic en cualquier punto del mapa** o usa el desplegable para ver la cámara en directo.
+        **YOLOv8n (ONNX)** detecta coches, camiones, autobuses y motos sobre la imagen real y
+        reemplaza la vieja estimación por bordes de asfalto.
         """
     )
 
@@ -655,131 +716,401 @@ with tab_cams:
     if cams_all.empty:
         st.warning("No se pudo cargar el catálogo de cámaras.")
     else:
-        live_cams = cams_all[
+        biz_cams = cams_all[
             (cams_all["source_id"].astype(str) == "2")
             & cams_all["url_image"].fillna("").astype(str).str.startswith("http")
         ].copy()
-        live_cams["etiqueta"] = (
-            live_cams["camera_name"].fillna(live_cams["camera_id"]).astype(str)
-            + " · "
-            + live_cams["road"].fillna("-").astype(str)
-        )
-        live_cams = live_cams.sort_values("etiqueta").reset_index(drop=True)
-        st.caption(
-            f"Se muestran las {len(live_cams)} cámaras de Bizkaimove (Diputación de Bizkaia), "
-            f"que son las que hoy sirven imágenes reales. Del resto de las {len(cams_all)} "
-            "cámaras del catálogo, los enlaces oficiales devuelven error o una imagen fija."
-        )
+        biz_cams["camera_id"] = biz_cams["camera_id"].astype(str)
+        biz_cams = biz_cams.sort_values(
+            ["camera_name", "camera_id"], na_position="last"
+        ).reset_index(drop=True)
 
-        if live_cams.empty:
-            st.info("Ahora mismo no hay cámaras con imagen en directo.")
+        if biz_cams.empty:
+            st.info("Ahora mismo no hay cámaras de Bizkaimove en el catálogo.")
         else:
-            map_col, pick_col = st.columns([3, 2])
-            with map_col:
-                fig_cams = px.scatter_map(
-                    live_cams,
-                    lat="latitude",
-                    lon="longitude",
-                    hover_name="etiqueta",
-                    zoom=9,
-                    center={
-                        "lat": float(live_cams["latitude"].mean()),
-                        "lon": float(live_cams["longitude"].mean()),
-                    },
-                    map_style="open-street-map",
-                    height=360,
-                )
-                fig_cams.update_traces(marker={"size": 11, "color": "#1f77b4"})
-                fig_cams.update_layout(margin={"r": 0, "t": 0, "l": 0, "b": 0})
-                st.plotly_chart(fig_cams, width="stretch")
-            with pick_col:
-                cam_idx = st.selectbox(
-                    "Elige una cámara",
-                    options=list(live_cams.index),
-                    format_func=lambda i: live_cams.loc[i, "etiqueta"],
-                )
-                cam_sel = live_cams.loc[cam_idx]
-                st.markdown(
-                    f"**Carretera:** {cam_sel.get('road') or '-'}  \n"
-                    f"**Punto kilométrico:** {cam_sel.get('kilometer') or '-'}  \n"
-                    f"**Provincia:** {cam_sel.get('province') or '-'}"
-                )
-                if st.button("🔄 Actualizar foto"):
-                    fetch_camera_image.clear()
+            availability = probe_camera_urls(tuple(biz_cams["url_image"].astype(str).tolist()))
+            biz_cams["is_live"] = (
+                biz_cams["url_image"].astype(str).map(lambda u: bool(availability.get(u, False)))
+            )
+            n_live = int(biz_cams["is_live"].sum())
 
-            img_bytes = fetch_camera_image(str(cam_sel["url_image"]))
-            if img_bytes is None:
-                st.warning("Esta cámara no está devolviendo imagen ahora mismo. Prueba con otra.")
+            ctrl_1, ctrl_2 = st.columns([3, 1])
+            only_live = ctrl_1.checkbox(
+                f"Mostrar solo cámaras con imagen activa ({n_live}/{len(biz_cams)})",
+                value=True,
+            )
+            if ctrl_2.button("🔄 Recomprobar activas", width="stretch"):
+                probe_camera_urls.clear()
+                fetch_camera_image.clear()
+                st.rerun()
+
+            view_cams = biz_cams[biz_cams["is_live"]].copy() if only_live else biz_cams.copy()
+            view_cams = view_cams.reset_index(drop=True)
+
+            if view_cams.empty:
+                st.warning("Ninguna cámara devolvió imagen activa en este instante.")
             else:
-                cv_feats = extract_camera_cv_features(img_bytes)
-                rendered = render_camera_analysis(img_bytes)
-                labels = describe_camera_features(cv_feats)
-
-                st.markdown("#### Paso a paso: de la foto a los números")
-                i1, i2, i3 = st.columns(3)
-                i1.image(img_bytes, caption="1. Foto real de la cámara", width="stretch")
-                i2.image(
-                    rendered["roi_png"],
-                    caption="2. Zona analizada: se ignora el cielo (parte oscurecida)",
-                    width="stretch",
-                )
-                i3.image(
-                    rendered["edges_png"],
-                    caption="3. Contornos detectados en la carretera (en amarillo)",
-                    width="stretch",
+                view_cams["etiqueta"] = view_cams.apply(
+                    lambda r: (
+                        f"{'' if r['is_live'] else '[Sin imagen] '}"
+                        f"{r.get('camera_name') or r['camera_id']} · {r.get('road') or '-'}"
+                    ),
+                    axis=1,
                 )
 
-                st.markdown("#### Resultado en palabras")
-                r1, r2, r3 = st.columns(3)
-                r1.metric(
-                    "💡 Luz",
-                    labels["luz"],
-                    f"{cv_feats['cam_brightness_mean']:.0f} / 255",
-                    delta_color="off",
-                )
-                r2.metric(
-                    "🌫️ Visibilidad",
-                    labels["visibilidad"].split(" (")[0],
-                    f"{cv_feats['cam_fog_visibility_score']:.2f} / 1",
-                    delta_color="off",
-                )
-                r3.metric(
-                    "🚗 Actividad en la calzada",
-                    labels["actividad"].split(" (")[0],
-                    f"{cv_feats['cam_road_clutter_score']:.2f} / 1",
-                    delta_color="off",
+                valid_ids = view_cams["camera_id"].tolist()
+                if st.session_state.get("selected_cam_id") not in valid_ids:
+                    st.session_state["selected_cam_id"] = valid_ids[0]
+
+                cur_id = st.session_state["selected_cam_id"]
+                view_cams["estado_mapa"] = view_cams.apply(
+                    lambda r: (
+                        "Seleccionada"
+                        if r["camera_id"] == cur_id
+                        else ("Activa" if r["is_live"] else "Sin imagen")
+                    ),
+                    axis=1,
                 )
 
-                with st.expander("¿Cómo se calcula cada número?"):
+                map_col, pick_col = st.columns([3, 2])
+                with map_col:
+                    fig_cams = px.scatter_map(
+                        view_cams,
+                        lat="latitude",
+                        lon="longitude",
+                        hover_name="etiqueta",
+                        color="estado_mapa",
+                        color_discrete_map={
+                            "Seleccionada": "#e74c3c",
+                            "Activa": "#1f77b4",
+                            "Sin imagen": "#95a5a6",
+                        },
+                        custom_data=["camera_id"],
+                        zoom=9.2,
+                        center={
+                            "lat": float(view_cams["latitude"].mean()),
+                            "lon": float(view_cams["longitude"].mean()),
+                        },
+                        map_style="open-street-map",
+                        height=380,
+                    )
+                    fig_cams.update_traces(marker={"size": 12})
+                    fig_cams.update_layout(
+                        margin={"r": 0, "t": 0, "l": 0, "b": 0},
+                        clickmode="event+select",
+                    )
+                    cam_event = st.plotly_chart(
+                        fig_cams,
+                        width="stretch",
+                        on_select="rerun",
+                        selection_mode="points",
+                        key="live_cams_map",
+                    )
+                    pts = (
+                        cam_event.selection.get("points", [])
+                        if cam_event and getattr(cam_event, "selection", None)
+                        else []
+                    )
+                    if pts:
+                        pt = pts[0]
+                        cdata = pt.get("customdata")
+                        clicked_cid = (
+                            str(cdata[0])
+                            if cdata
+                            else (
+                                valid_ids[int(pt["point_index"])]
+                                if pt.get("point_index") is not None
+                                and int(pt["point_index"]) < len(valid_ids)
+                                else None
+                            )
+                        )
+                        if (
+                            clicked_cid
+                            and clicked_cid in valid_ids
+                            and clicked_cid != st.session_state.get("_last_map_cam_id")
+                        ):
+                            st.session_state["_last_map_cam_id"] = clicked_cid
+                            st.session_state["selected_cam_id"] = clicked_cid
+                            st.rerun()
+
+                with pick_col:
+                    id_to_label = dict(
+                        zip(view_cams["camera_id"], view_cams["etiqueta"], strict=False)
+                    )
+                    chosen_id = st.selectbox(
+                        "Elige una cámara (o haz clic en el mapa)",
+                        options=valid_ids,
+                        index=valid_ids.index(st.session_state["selected_cam_id"]),
+                        format_func=lambda cid: id_to_label.get(cid, cid),
+                    )
+                    if chosen_id != st.session_state["selected_cam_id"]:
+                        st.session_state["selected_cam_id"] = chosen_id
+                        st.rerun()
+
+                    cam_sel = view_cams[view_cams["camera_id"] == chosen_id].iloc[0]
                     st.markdown(
-                        f"""
-                        | Medida | Valor | Cómo se obtiene |
-                        | --- | --- | --- |
-                        | Luminosidad | `{cv_feats["cam_brightness_mean"]}` | Brillo medio de la zona analizada (0 = negro, 255 = blanco). |
-                        | Contraste | `{cv_feats["cam_contrast_std"]}` | Cuánto varían los tonos: imagen plana o con niebla = contraste bajo. |
-                        | Densidad de bordes | `{cv_feats["cam_edge_density"]}` | Proporción de píxeles amarillos de la imagen 3 (filtro de Sobel). |
-                        | Visibilidad | `{cv_feats["cam_fog_visibility_score"]}` | Mezcla de nitidez (filtro Laplaciano) y contraste, de 0 a 1. |
-                        | Actividad | `{cv_feats["cam_road_clutter_score"]}` | Mezcla de bordes y contraste, de 0 a 1. Aproximación, no un conteo de coches. |
-                        """  # noqa: E501
+                        f"**ID:** `{cam_sel['camera_id']}`  \n"
+                        f"**Carretera:** {cam_sel.get('road') or '-'}  \n"
+                        f"**Punto kilométrico:** {cam_sel.get('kilometer') or '-'}  \n"
+                        f"**Provincia:** {cam_sel.get('province') or '-'}"
+                    )
+                    if st.button("🔄 Actualizar foto", key="refresh_cam_photo"):
+                        fetch_camera_image.clear()
+                        st.rerun()
+
+                img_bytes = fetch_camera_image(str(cam_sel["url_image"]))
+                if img_bytes is None:
+                    st.warning("Esta cámara no devuelve imagen en este momento. Elige otra.")
+                else:
+                    yolo_res = detect_vehicles(img_bytes)
+                    cv_feats = extract_camera_cv_features(img_bytes, use_yolo=False)
+                    merged_feats = {
+                        **cv_feats,
+                        "cam_vehicle_count": yolo_res.get("vehicle_count", 0),
+                    }
+                    labels = describe_camera_features(merged_feats)
+
+                    st.markdown("#### Foto en directo vs Detección de vehículos (YOLOv8n ONNX)")
+                    i1, i2 = st.columns(2)
+                    i1.image(img_bytes, caption="1. Foto real actual", width="stretch")
+                    if yolo_res.get("yolo_available"):
+                        boxed_png = render_yolo_detections(img_bytes, yolo_res["detections"])
+                        i2.image(
+                            boxed_png,
+                            caption=(
+                                f"2. YOLOv8n en CPU · {yolo_res['vehicle_count']} "
+                                "vehículos detectados"
+                            ),
+                            width="stretch",
+                        )
+                    else:
+                        i2.info("El modelo YOLOv8n no está disponible en este entorno.")
+
+                    st.markdown("#### Resultado en palabras")
+                    r1, r2, r3, r4 = st.columns(4)
+                    breakdown = (
+                        f"{yolo_res['cars']} coches · "
+                        f"{yolo_res['heavy_vehicles']} pesados · "
+                        f"{yolo_res['motorcycles']} motos"
+                    )
+                    r1.metric(
+                        "🚗 Vehículos detectados",
+                        f"{yolo_res['vehicle_count']} ({yolo_res['traffic_level']})",
+                        breakdown,
+                        delta_color="off",
+                    )
+                    r2.metric(
+                        "💡 Luz",
+                        labels["luz"],
+                        f"{cv_feats['cam_brightness_mean']:.0f} / 255",
+                        delta_color="off",
+                    )
+                    r3.metric(
+                        "🌫️ Visibilidad",
+                        labels["visibilidad"].split(" (")[0],
+                        f"{cv_feats['cam_fog_visibility_score']:.2f} / 1",
+                        delta_color="off",
+                    )
+                    r4.metric(
+                        "📐 Resolución",
+                        f"{cv_feats['image_width']}×{cv_feats['image_height']}",
                     )
 
-                history = load_camera_history(str(cam_sel["camera_id"]))
-                st.markdown("#### Historial guardado automáticamente (Airflow, cada hora)")
-                if history.empty:
-                    st.caption(
-                        "Esta cámara aún no tiene capturas guardadas. El DAG 04 guarda "
-                        "15 cámaras por ejecución y va rotando."
+                    with st.expander("¿Cómo funciona YOLOv8n y qué limitaciones tiene?"):
+                        st.markdown(
+                            """
+                            - **Detección real:** `YOLOv8n` en formato ONNX (`onnxruntime` en CPU)
+                              localiza únicamente **coches, motos, autobuses y camiones** (clases
+                              COCO 2, 3, 5 y 7), ignorando líneas de carril, señales o árboles.
+                            - **Visibilidad y luz:** se siguen midiendo con contraste/nitidez (Sobel
+                              + Laplaciano) y brillo medio en la mitad inferior de la calzada.
+                            - **Límite real:** las cámaras públicas son `512×288` px; de día acierta
+                              con mucha precisión, mientras que de noche los vehículos muy lejanos
+                              (solo dos faros pequeños) pueden quedar sin detectar.
+                            """
+                        )
+
+                    history = load_camera_history(str(cam_sel["camera_id"]))
+                    st.markdown("#### Historial guardado automáticamente (Airflow, cada hora)")
+                    if history.empty:
+                        st.caption(
+                            "Esta cámara aún no tiene capturas guardadas. El DAG 04 guarda "
+                            "15 cámaras por ejecución y va rotando."
+                        )
+                    else:
+                        hist_plot = history.rename(
+                            columns={
+                                "captured_at": "Fecha",
+                                "cam_fog_visibility_score": "Visibilidad",
+                                "cam_road_clutter_score": "Ocupación",
+                            }
+                        )
+                        st.caption(f"{len(history)} capturas guardadas para esta cámara.")
+                        st.line_chart(hist_plot.set_index("Fecha")[["Visibilidad", "Ocupación"]])
+
+with tab_cong:
+    st.subheader("🚦 Predicción de Velocidad Media y Nivel de Congestión (Valor Agregado)")
+    st.markdown(
+        """
+        Modelo de regresión independiente (`euskadi-traffic-congestion`) entrenado sobre lecturas
+        reales de los sensores de tráfico de Open Data Euskadi (`/flows`) combinadas con clima.
+        También enriquece automáticamente el simulador de severidad cuando hay un sensor a < 5 km.
+        """
+    )
+
+    ok_meters, meters_data = fetch_api_json("/meters/active")
+    if not ok_meters or not meters_data:
+        st.info(
+            "Aún no hay sensores activos entrenados en MLflow. Ejecuta en Airflow el DAG "
+            "`05_train_congestion_model` para activar la predicción de velocidad."
+        )
+    else:
+        meters_df = pd.DataFrame(meters_data).dropna(subset=["latitude", "longitude"]).copy()
+        meters_df["etiqueta"] = (
+            meters_df["meter_id"].astype(str)
+            + " · "
+            + meters_df["description"].fillna("-").astype(str)
+        )
+        meter_ids = meters_df["meter_id"].astype(str).tolist()
+        if st.session_state.get("selected_meter_id") not in meter_ids:
+            st.session_state["selected_meter_id"] = meter_ids[0]
+
+        cur_mid = st.session_state["selected_meter_id"]
+        meters_df["estado_mapa"] = meters_df["meter_id"].map(
+            lambda m: "Seleccionado" if str(m) == cur_mid else "Sensor activo"
+        )
+
+        m_col1, m_col2 = st.columns([3, 2])
+        with m_col1:
+            fig_m = px.scatter_map(
+                meters_df,
+                lat="latitude",
+                lon="longitude",
+                hover_name="etiqueta",
+                color="estado_mapa",
+                color_discrete_map={"Seleccionado": "#e74c3c", "Sensor activo": "#2ecc71"},
+                custom_data=["meter_id"],
+                zoom=11.0,
+                center={
+                    "lat": float(meters_df["latitude"].mean()),
+                    "lon": float(meters_df["longitude"].mean()),
+                },
+                map_style="open-street-map",
+                height=340,
+            )
+            fig_m.update_traces(marker={"size": 12})
+            fig_m.update_layout(margin={"r": 0, "t": 0, "l": 0, "b": 0}, clickmode="event+select")
+            m_event = st.plotly_chart(
+                fig_m,
+                width="stretch",
+                on_select="rerun",
+                selection_mode="points",
+                key="active_meters_map",
+            )
+            m_pts = (
+                m_event.selection.get("points", [])
+                if m_event and getattr(m_event, "selection", None)
+                else []
+            )
+            if m_pts:
+                pt = m_pts[0]
+                cdata = pt.get("customdata")
+                clicked_mid = (
+                    str(cdata[0])
+                    if cdata
+                    else (
+                        meter_ids[int(pt["point_index"])]
+                        if pt.get("point_index") is not None
+                        and int(pt["point_index"]) < len(meter_ids)
+                        else None
                     )
-                else:
-                    hist_plot = history.rename(
-                        columns={
-                            "captured_at": "Fecha",
-                            "cam_fog_visibility_score": "Visibilidad",
-                            "cam_road_clutter_score": "Actividad",
-                        }
-                    )
-                    st.caption(f"{len(history)} capturas guardadas para esta cámara.")
-                    st.line_chart(hist_plot.set_index("Fecha")[["Visibilidad", "Actividad"]])
+                )
+                if (
+                    clicked_mid
+                    and clicked_mid in meter_ids
+                    and clicked_mid != st.session_state.get("_last_map_meter_id")
+                ):
+                    st.session_state["_last_map_meter_id"] = clicked_mid
+                    st.session_state["selected_meter_id"] = clicked_mid
+                    st.rerun()
+
+        with m_col2:
+            mid_to_label = dict(zip(meters_df["meter_id"], meters_df["etiqueta"], strict=False))
+            chosen_mid = st.selectbox(
+                "Sensor de tráfico (o haz clic en el mapa)",
+                options=meter_ids,
+                index=meter_ids.index(st.session_state["selected_meter_id"]),
+                format_func=lambda mid: mid_to_label.get(mid, mid),
+            )
+            if chosen_mid != st.session_state["selected_meter_id"]:
+                st.session_state["selected_meter_id"] = chosen_mid
+                st.rerun()
+
+            day_names = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
+            c_day = st.selectbox(
+                "Día de la semana",
+                options=list(range(7)),
+                index=datetime.now().weekday(),
+                format_func=lambda d: day_names[d],
+                key="cong_day",
+            )
+            c_hour = st.slider("Hora a consultar", 0, 23, datetime.now().hour, key="cong_hour")
+            wc1, wc2, wc3 = st.columns(3)
+            c_temp = wc1.number_input("Temp (°C)", value=11.0, step=1.0, key="cong_temp")
+            c_rain = wc2.number_input(
+                "Lluvia (mm)", min_value=0.0, value=0.0, step=1.0, key="cong_rain"
+            )
+            c_wind = wc3.number_input(
+                "Rachas (km/h)", min_value=0.0, value=20.0, step=5.0, key="cong_wind"
+            )
+
+        cong_payload = {
+            "meter_id": chosen_mid,
+            "hour": int(c_hour),
+            "day_of_week": int(c_day),
+            "temp_c": float(c_temp),
+            "precip_mm": float(c_rain),
+            "precip_3h_mm": float(c_rain * 2.0),
+            "wind_gust_kmh": float(c_wind),
+        }
+        ok_day, day_resp = fetch_api_json(
+            "/predict/congestion/day", method="POST", payload=cong_payload
+        )
+        if not ok_day:
+            st.warning(f"No se pudo obtener predicción de velocidad: {day_resp}")
+        else:
+            hourly_df = pd.DataFrame(day_resp["hourly"])
+            selected_row = hourly_df[hourly_df["hour"] == int(c_hour)].iloc[0]
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric(
+                f"Velocidad estimada ({c_hour:02d}:00)",
+                f"{selected_row['predicted_speed_kmh']:.1f} km/h",
+            )
+            k2.metric("Flujo libre (p90)", f"{selected_row['free_flow_speed_kmh']:.1f} km/h")
+            k3.metric("Índice congestión", f"{selected_row['congestion_index'] * 100:.0f} %")
+            k4.metric("Estado estimado", str(selected_row["congestion_level"]))
+
+            fig_curve = px.line(
+                hourly_df,
+                x="hour",
+                y="predicted_speed_kmh",
+                markers=True,
+                title=f"Velocidad prevista 24h — Sensor {chosen_mid} ({day_names[c_day]})",
+                labels={"hour": "Hora del día", "predicted_speed_kmh": "Velocidad media (km/h)"},
+            )
+            fig_curve.add_hline(
+                y=float(selected_row["free_flow_speed_kmh"]),
+                line_dash="dash",
+                line_color="#2ecc71",
+                annotation_text="Flujo libre (p90)",
+            )
+            fig_curve.add_vline(
+                x=int(c_hour),
+                line_dash="dot",
+                line_color="#e74c3c",
+                annotation_text=f"{c_hour:02d}:00h",
+            )
+            st.plotly_chart(fig_curve, width="stretch")
 
 with tab_obs:
     st.subheader("Estado reciente del Data Warehouse, Predicciones y Drift (Evidently)")

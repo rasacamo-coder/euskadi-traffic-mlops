@@ -60,14 +60,14 @@ flowchart LR
 
 | Capa | Tecnología | Puerto | Rol en la plataforma |
 | :--- | :--- | :---: | :--- |
-| **Orquestación** | Apache Airflow 2.10 (`LocalExecutor`) | `8080` | 4 DAGs: ingesta diaria/backfill paralelo, enriquecimiento multimodal (`@hourly`), entrenamiento sin fuga y monitorización de drift |
+| **Orquestación** | Apache Airflow 2.10 (`LocalExecutor`) | `8080` | 5 DAGs: ingesta diaria/backfill, enriquecimiento (`@hourly`), entrenamiento severidad, congestión/velocidad (`@weekly`) y drift |
 | **Infraestructura** | Docker Compose / Docker Desktop | — | Despliegue reproducible multi-servicio con healthchecks y volúmenes persistentes |
 | **Data Lake** | MinIO (S3) | `9000` / `9001` | Buckets `raw-traffic`, `mlflow-artifacts`, `evidently-reports` y `camera-snapshots` |
 | **Data Warehouse** | PostgreSQL 16 (Multi-DB) | `5432` | Bases `traffic_dw` (`dw.*` + Feature Store v2, `monitoring.*`), `mlflow` y `airflow` |
-| **Entrenamiento** | `scikit-learn` + `Pillow`/`SciPy`/`pyproj` | — | Pipelines (`ColumnTransformer` + `LogisticRegression`, `RandomForest`, `HistGradientBoosting`) con **Walk-Forward CV** y features multimodales |
+| **Entrenamiento** | `scikit-learn` + `onnxruntime` (`YOLOv8n`) | — | Clasificador de severidad (`euskadi-traffic-severity`), regresor de velocidad/congestión (`euskadi-traffic-congestion`) y visión `YOLOv8n` en CPU |
 | **Model Tracking** | MLflow Tracking & Model Registry | `5000` | Comparativa de experimentos, versionado en MinIO y promoción automática de `@champion` |
-| **Serving** | FastAPI + Uvicorn | `8000` | API REST (`/health`, `/model-info`, `/predict`, `/predict/batch`, `/reload-model`, `/cameras/nearest`) + Feature Store online |
-| **Frontend** | Streamlit + Plotly | `8501` | Simulador con contexto clima/flujo, mapa de Euskadi, **pestaña de cámaras en directo con el análisis de visión paso a paso** y reportes Evidently |
+| **Serving** | FastAPI + Uvicorn | `8000` | API REST (`/predict`, `/predict/congestion`, `/predict/congestion/day`, `/meters/active`, `/cameras/nearest`, `/reload-model`) |
+| **Frontend** | Streamlit + Plotly | `8501` | Simulador combinado, mapa en tiempo real, **cámaras clicables con cajas YOLOv8n**, **curva 24h de velocidad/congestión** y Evidently |
 | **Monitorización** | Evidently + Grafana | `3000` | Detección estadística de *Data Drift* (K-S, Chi-cuadrado) y dashboard aprovisionado como código |
 | **CI/CD** | GitHub Actions | — | `ci.yml` (`ruff`, `pytest`, `docker compose config`, build) y `cd.yml` (publicación en GHCR + smoke test) |
 
@@ -137,8 +137,13 @@ Por ello, el Data Warehouse conserva todo el histórico anual para monitorizaci�
 | 60 días | HistGradientBoosting | 0.4924 | **0.5017** | +0.0093 |
 | 60 días | RandomForest | 0.5091 | **0.5207** | +0.0116 |
 
-### ¿Qué hace (y qué no) el módulo de visión?
-[`camera_cv.py`](src/traffic_mlops/vision/camera_cv.py) descarga la foto actual de una cámara, ignora el cielo (35 % superior) y calcula con filtros clásicos (Sobel y Laplaciano) cinco medidas: **luminosidad, contraste, densidad de bordes, visibilidad y actividad en la calzada**. Tarda ~10 ms en CPU. **No reconoce ni cuenta vehículos y no se entrena**: es una medición fija cuyos números se guardan como variables para el modelo de severidad. La pestaña **📷 Cámaras en Directo** de Streamlit muestra el proceso paso a paso (foto real → zona analizada → contornos detectados).
+### ¿Cómo funciona el módulo de visión (`YOLOv8n` + métricas de luz/niebla)?
+[`yolo_detector.py`](src/traffic_mlops/vision/yolo_detector.py) ejecuta **YOLOv8n en formato ONNX (`onnxruntime` en CPU)** para detectar vehículos reales (**coches, motos, autobuses y camiones**, ignorando líneas del asfalto, señales o árboles), mientras [`camera_cv.py`](src/traffic_mlops/vision/camera_cv.py) calcula brillo y visibilidad en la mitad inferior de la calzada. La pestaña **📷 Cámaras YOLO** permite hacer clic directamente sobre cualquier punto del mapa, filtrar solo cámaras con imagen activa y ver las cajas detectadas sobre la foto en directo.
+
+### Predicción de velocidad media y congestión (`euskadi-traffic-congestion`)
+Como valor agregado paralelo a la severidad, [`train_congestion.py`](src/traffic_mlops/training/train_congestion.py) entrena un modelo de regresión sobre lecturas reales de sensores de velocidad (`/flows`) y meteorología, evaluado por `MAE` (km/h) y `R²` en Walk-Forward CV:
+- En la pestaña **🚦 Velocidad & Congestión** puedes seleccionar cualquier sensor activo en el mapa y ver su **curva de velocidad estimada de 24 horas** comparada contra su velocidad libre (`p90`) y el índice de congestión (`FLUIDO` / `MODERADO` / `CONGESTIONADO`).
+- Cuando lanzas una predicción en el **Simulador de Incidencia** cerca de un sensor (`<= 5 km`), FastAPI combina automáticamente ambos modelos y devuelve tanto la **severidad** como la **velocidad/congestión estimada** en ese tramo.
 
 ---
 

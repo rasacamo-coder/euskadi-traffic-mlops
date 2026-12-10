@@ -20,8 +20,12 @@ from traffic_mlops.ingestion.api_client import EuskadiTrafficClient
 from traffic_mlops.ingestion.enrichment_loader import EnrichmentLoader, normalize_camera_record
 from traffic_mlops.serving.model_loader import ServingState, predict_dataframe
 from traffic_mlops.serving.schemas import (
+    ActiveMeterInfo,
     BatchPredictionRequest,
     BatchPredictionResponse,
+    CongestionDayResponse,
+    CongestionInput,
+    CongestionResponse,
     HealthResponse,
     ModelInfoResponse,
     NearestCameraResponse,
@@ -38,8 +42,9 @@ serving_state = ServingState(get_settings())
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Attempt to load the @champion model on startup without blocking boot."""
+    """Attempt to load both @champion models on startup without blocking boot."""
     serving_state.load_champion_model()
+    serving_state.load_congestion_model()
     yield
 
 
@@ -108,6 +113,59 @@ def _load_cameras_catalog() -> pd.DataFrame:
     return pd.DataFrame(cleaned)
 
 
+def _attach_congestion_context(rows: list[dict[str, Any]]) -> list[dict[str, Any] | None]:
+    """Predict nearby road speed/congestion and enrich missing flow_speed_avg."""
+    if not serving_state.is_congestion_loaded:
+        return [None] * len(rows)
+
+    contexts: list[dict[str, Any] | None] = [None] * len(rows)
+    query_indices: list[int] = []
+    query_rows: list[dict[str, Any]] = []
+    distances: list[float] = []
+
+    for idx, row in enumerate(rows):
+        match = serving_state.find_nearest_profiled_meter(
+            row.get("latitude"),
+            row.get("longitude"),
+            max_km=5.0,
+        )
+        if not match:
+            continue
+        mid, dist_km = match
+        hour_val = int(row.get("hour") if row.get("hour") is not None else 12)
+        query_indices.append(idx)
+        distances.append(dist_km)
+        query_rows.append(
+            {
+                "meter_id": mid,
+                "hour": hour_val,
+                "slot_start_min": hour_val * 60,
+                "day_of_week": int(
+                    row.get("day_of_week") if row.get("day_of_week") is not None else 2
+                ),
+                "temp_c": row.get("temp_c"),
+                "precip_mm": row.get("precip_mm"),
+                "precip_3h_mm": row.get("precip_3h_mm"),
+                "wind_gust_kmh": row.get("wind_gust_kmh"),
+            }
+        )
+
+    if query_rows:
+        try:
+            preds = serving_state.predict_congestion_rows(query_rows)
+            for q_idx, dist_km, pred in zip(query_indices, distances, preds, strict=False):
+                ctx = {**pred, "distance_km": dist_km}
+                contexts[q_idx] = ctx
+                if rows[q_idx].get("flow_speed_avg") is None:
+                    rows[q_idx]["flow_speed_avg"] = pred["predicted_speed_kmh"]
+                if rows[q_idx].get("nearest_meter_dist_km") is None:
+                    rows[q_idx]["nearest_meter_dist_km"] = dist_km
+        except Exception as exc:
+            logger.debug("Congestion context enrichment skipped: %s", exc)
+
+    return contexts
+
+
 def _run_inference(items: list[TrafficIncidenceInput]) -> tuple[list[PredictionResponse], float]:
     if not serving_state.is_loaded:
         # Try lazy reload once in case model was promoted after API started
@@ -120,7 +178,9 @@ def _run_inference(items: list[TrafficIncidenceInput]) -> tuple[list[PredictionR
             )
 
     t0 = time.perf_counter()
-    raw_df = pd.DataFrame(_enrich_payload_rows(items))
+    enriched_rows = _enrich_payload_rows(items)
+    congestion_contexts = _attach_congestion_context(enriched_rows)
+    raw_df = pd.DataFrame(enriched_rows)
     features_df = extract_features(raw_df)
 
     preds, probas_list, confidences = predict_dataframe(serving_state.model, features_df)
@@ -142,6 +202,7 @@ def _run_inference(items: list[TrafficIncidenceInput]) -> tuple[list[PredictionR
                 model_name=model_name,
                 model_version=model_version,
                 latency_ms=per_item_ms,
+                congestion_context=congestion_contexts[idx],
             )
         )
         log_rows.append(
@@ -194,18 +255,123 @@ def model_info() -> ModelInfoResponse:
         run_id=serving_state.run_id,
         metrics=serving_state.metrics,
         loaded_at=serving_state.loaded_at,
+        congestion_model_loaded=serving_state.is_congestion_loaded,
+        congestion_model_name=serving_state.settings.mlflow_congestion_model_name,
+        congestion_model_version=serving_state.congestion_version,
+        congestion_metrics=serving_state.congestion_metrics,
     )
 
 
 @app.post("/reload-model", response_model=ModelInfoResponse, tags=["System"])
 def reload_model() -> ModelInfoResponse:
     ok = serving_state.load_champion_model()
+    serving_state.load_congestion_model()
     if not ok:
         raise HTTPException(
             status_code=404,
             detail="Could not load @champion model from MLflow Model Registry.",
         )
     return model_info()
+
+
+@app.get("/meters/active", response_model=list[ActiveMeterInfo], tags=["Congestion"])
+def list_active_meters() -> list[ActiveMeterInfo]:
+    """Return profiled traffic sensors with live speed models."""
+    if not serving_state.meter_profiles:
+        serving_state.load_congestion_model()
+
+    if serving_state.meter_profiles:
+        items = [
+            ActiveMeterInfo(
+                meter_id=mid,
+                province=prof.get("province"),
+                description=prof.get("description"),
+                latitude=prof.get("latitude"),
+                longitude=prof.get("longitude"),
+                free_flow_speed_kmh=prof.get("free_flow_speed_kmh"),
+                mean_speed_kmh=prof.get("mean_speed_kmh"),
+                readings=prof.get("readings"),
+            )
+            for mid, prof in sorted(serving_state.meter_profiles.items())
+        ]
+        return items
+
+    try:
+        df = EnrichmentLoader(serving_state.settings).load_active_speed_meters()
+        return [
+            ActiveMeterInfo(
+                meter_id=str(row["meter_id"]),
+                province=row.get("province"),
+                description=row.get("description"),
+                latitude=float(row["latitude"]),
+                longitude=float(row["longitude"]),
+                free_flow_speed_kmh=float(row["free_flow_speed_kmh"]),
+                mean_speed_kmh=float(row["avg_speed_kmh"]),
+                readings=int(row["readings"]),
+            )
+            for _, row in df.iterrows()
+        ]
+    except Exception:
+        return []
+
+
+def _ensure_congestion_loaded() -> None:
+    if not serving_state.is_congestion_loaded and not serving_state.load_congestion_model():
+        raise HTTPException(
+            status_code=503,
+            detail="Congestion @champion model not loaded yet. Run DAG 05_train_congestion_model.",
+        )
+
+
+@app.post("/predict/congestion", response_model=CongestionResponse, tags=["Congestion"])
+def predict_congestion(payload: CongestionInput) -> CongestionResponse:
+    _ensure_congestion_loaded()
+    slot_min = payload.slot_start_min if payload.slot_start_min is not None else payload.hour * 60
+    row = {
+        "meter_id": payload.meter_id,
+        "hour": payload.hour,
+        "slot_start_min": slot_min,
+        "day_of_week": payload.day_of_week,
+        "temp_c": payload.temp_c,
+        "precip_mm": payload.precip_mm,
+        "precip_3h_mm": payload.precip_3h_mm,
+        "wind_gust_kmh": payload.wind_gust_kmh,
+    }
+    pred = serving_state.predict_congestion_rows([row])[0]
+    return CongestionResponse(
+        **pred,
+        hour=payload.hour,
+        model_name=serving_state.settings.mlflow_congestion_model_name,
+    )
+
+
+@app.post("/predict/congestion/day", response_model=CongestionDayResponse, tags=["Congestion"])
+def predict_congestion_day(payload: CongestionInput) -> CongestionDayResponse:
+    """Predict full 24-hour speed curve for a given sensor, day of week, and weather scenario."""
+    _ensure_congestion_loaded()
+    rows = [
+        {
+            "meter_id": payload.meter_id,
+            "hour": h,
+            "slot_start_min": h * 60,
+            "day_of_week": payload.day_of_week,
+            "temp_c": payload.temp_c,
+            "precip_mm": payload.precip_mm,
+            "precip_3h_mm": payload.precip_3h_mm,
+            "wind_gust_kmh": payload.wind_gust_kmh,
+        }
+        for h in range(24)
+    ]
+    preds = serving_state.predict_congestion_rows(rows)
+    hourly = [
+        CongestionResponse(
+            **pred,
+            hour=h,
+            model_name=serving_state.settings.mlflow_congestion_model_name,
+        )
+        for h, pred in enumerate(preds)
+    ]
+    return CongestionDayResponse(meter_id=payload.meter_id, hourly=hourly)
 
 
 @app.post("/predict", response_model=PredictionResponse, tags=["Inference"])

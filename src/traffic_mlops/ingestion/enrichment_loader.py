@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from typing import Any
@@ -35,6 +36,31 @@ from traffic_mlops.ingestion.weather_client import PROVINCE_CENTROIDS, OpenMeteo
 from traffic_mlops.vision.camera_cv import extract_camera_cv_features, haversine_km
 
 logger = logging.getLogger(__name__)
+
+# Active meters verified in Open Data Euskadi with both speedAvg > 0 and totalVehicles > 0
+ACTIVE_SPEED_METER_IDS: tuple[str, ...] = (
+    "5_492",
+    "5_493",
+    "5_508",
+    "5_520",
+    "5_521",
+    "5_523",
+    "5_526",
+    "5_529",
+    "5_531",
+    "5_532",
+    "5_534",
+    "5_542",
+    "5_546",
+    "5_547",
+    "5_549",
+    "5_551",
+    "5_552",
+    "5_554",
+    "5_557",
+    "5_562",
+    "5_566",
+)
 
 V2_DDL_STATEMENTS = [
     """
@@ -816,3 +842,141 @@ class EnrichmentLoader:
                             enriched["flow_speed_avg"] = float(flow.iloc[0]["speed_avg"])
 
         return enriched
+
+    def backfill_active_flows(
+        self,
+        days: int = 21,
+        end_date: date | None = None,
+        meter_ids: list[str] | tuple[str, ...] | None = None,
+        workers: int = 6,
+        skip_existing: bool = True,
+    ) -> int:
+        """Parallel backfill of hourly/15-min flow+speed readings for active speed meters."""
+        self.ensure_v2_tables()
+        target_end = end_date or date.today()
+        target_meters = list(meter_ids or ACTIVE_SPEED_METER_IDS)
+        dates = [target_end - timedelta(days=offset) for offset in range(max(days, 1))]
+
+        existing_pairs: set[tuple[str, date]] = set()
+        if skip_existing and dates:
+            existing_df = self._read_sql_df(
+                """
+                SELECT DISTINCT meter_id, flow_date
+                FROM dw.traffic_flows
+                WHERE flow_date >= :min_date AND flow_date <= :max_date
+                """,
+                {"min_date": min(dates), "max_date": max(dates)},
+            )
+            for _, row in existing_df.iterrows():
+                fd = row["flow_date"]
+                if isinstance(fd, datetime):
+                    fd = fd.date()
+                existing_pairs.add((str(row["meter_id"]), fd))
+
+        jobs = [
+            (mid, d)
+            for d in dates
+            for mid in target_meters
+            if not (skip_existing and (mid, d) in existing_pairs)
+        ]
+        if not jobs:
+            logger.info(
+                "All %s active meter-day flow pairs already present.",
+                len(dates) * len(target_meters),
+            )
+            return 0
+
+        def _fetch_job(mid: str, d: date) -> list[dict[str, Any]]:
+            raw_id = mid.split("_", 1)[-1]
+            raw_rows = EuskadiTrafficClient().fetch_flows_by_meter(d, raw_id, max_pages=10)
+            out: list[dict[str, Any]] = []
+            for r in raw_rows:
+                norm = normalize_flow_record(r)
+                if norm and norm["meter_id"] == mid:
+                    out.append(norm)
+            return out
+
+        dedup: dict[tuple[str, str, str], dict[str, Any]] = {}
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, 10))) as pool:
+            futs = [pool.submit(_fetch_job, mid, d) for mid, d in jobs]
+            for fut in as_completed(futs):
+                try:
+                    for item in fut.result():
+                        dedup[(item["meter_id"], item["flow_date"], item["time_rank"])] = item
+                except Exception as exc:
+                    logger.debug("Active meter flow fetch skipped: %s", exc)
+
+        rows = list(dedup.values())
+        if not rows:
+            return 0
+
+        sql = text(
+            """
+            INSERT INTO dw.traffic_flows (
+                meter_id, source_id, flow_date, time_rank,
+                slot_start_min, total_vehicles, speed_avg, ingested_at
+            ) VALUES (
+                :meter_id, :source_id, :flow_date, :time_rank,
+                :slot_start_min, :total_vehicles, :speed_avg, NOW()
+            )
+            ON CONFLICT (meter_id, flow_date, time_rank) DO UPDATE SET
+                total_vehicles = EXCLUDED.total_vehicles,
+                speed_avg = EXCLUDED.speed_avg,
+                ingested_at = NOW()
+            """
+        )
+        with self.engine.begin() as conn:
+            conn.execute(sql, rows)
+        logger.info("Backfilled %s active flow+speed rows across %s jobs.", len(rows), len(jobs))
+        return len(rows)
+
+    def load_flows_training_dataframe(self, lookback_days: int = 45) -> pd.DataFrame:
+        """Load speed+weather enriched flow observations ordered chronologically."""
+        self.ensure_v2_tables()
+        return self._read_sql_df(
+            """
+            SELECT f.meter_id, f.flow_date, f.time_rank, f.slot_start_min,
+                   f.total_vehicles, f.speed_avg,
+                   COALESCE(m.province, 'BIZKAIA') AS province,
+                   COALESCE(NULLIF(m.description, ''), m.municipality, f.meter_id) AS description,
+                   m.latitude, m.longitude,
+                   w.temp_c, w.precip_mm, w.precip_3h_mm, w.wind_gust_kmh
+            FROM dw.traffic_flows f
+            LEFT JOIN dw.traffic_meters m ON f.meter_id = m.meter_id
+            LEFT JOIN dw.weather_observations w
+              ON w.province = COALESCE(m.province, 'BIZKAIA')
+             AND w.obs_date = f.flow_date
+             AND w.hour = LEAST(23, GREATEST(0, f.slot_start_min / 60))
+            WHERE f.speed_avg IS NOT NULL
+              AND f.speed_avg > 0
+              AND f.total_vehicles IS NOT NULL
+              AND f.total_vehicles > 0
+              AND f.slot_start_min IS NOT NULL
+              AND f.flow_date >= CURRENT_DATE - :lookback_days
+            ORDER BY f.flow_date ASC, f.slot_start_min ASC, f.meter_id ASC
+            """,
+            {"lookback_days": int(lookback_days)},
+        )
+
+    def load_active_speed_meters(self) -> pd.DataFrame:
+        """Return active sensors that have valid speed readings with free-flow reference."""
+        self.ensure_v2_tables()
+        return self._read_sql_df(
+            """
+            SELECT f.meter_id,
+                   COALESCE(m.province, 'BIZKAIA') AS province,
+                   COALESCE(NULLIF(m.description, ''), m.municipality, f.meter_id) AS description,
+                   m.latitude, m.longitude,
+                   COUNT(*) AS readings,
+                   ROUND(AVG(f.speed_avg)::numeric, 1) AS avg_speed_kmh,
+                   ROUND(PERCENTILE_CONT(0.90) WITHIN GROUP (ORDER BY f.speed_avg)::numeric, 1)
+                       AS free_flow_speed_kmh
+            FROM dw.traffic_flows f
+            JOIN dw.traffic_meters m ON f.meter_id = m.meter_id
+            WHERE f.speed_avg IS NOT NULL AND f.speed_avg > 0
+              AND m.latitude IS NOT NULL AND m.longitude IS NOT NULL
+            GROUP BY f.meter_id, m.province, m.description, m.municipality, m.latitude, m.longitude
+            HAVING COUNT(*) >= 5
+            ORDER BY readings DESC, f.meter_id ASC
+            """
+        )
