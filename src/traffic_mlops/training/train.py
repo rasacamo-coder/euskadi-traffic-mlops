@@ -450,7 +450,7 @@ def train_and_register(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train Euskadi traffic severity models.")
-    parser.add_argument("--lookback-days", type=int, default=365)
+    parser.add_argument("--lookback-days", type=int, default=60)
     parser.add_argument("--no-mlflow", action="store_true")
     parser.add_argument("--min-improvement", type=float, default=0.0)
     args = parser.parse_args()
