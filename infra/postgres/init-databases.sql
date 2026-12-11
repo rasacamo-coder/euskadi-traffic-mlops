@@ -183,6 +183,8 @@ CREATE TABLE IF NOT EXISTS dw.camera_cv_features (
     cam_edge_density          DOUBLE PRECISION,
     cam_fog_visibility_score  DOUBLE PRECISION,
     cam_road_clutter_score    DOUBLE PRECISION,
+    cam_vehicle_count         INTEGER,
+    cam_heavy_vehicle_count   INTEGER,
     image_width               INTEGER,
     image_height              INTEGER,
     snapshot_s3_uri           TEXT

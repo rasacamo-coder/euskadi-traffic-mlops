@@ -137,11 +137,15 @@ V2_DDL_STATEMENTS = [
         cam_edge_density          DOUBLE PRECISION,
         cam_fog_visibility_score  DOUBLE PRECISION,
         cam_road_clutter_score    DOUBLE PRECISION,
+        cam_vehicle_count         INTEGER,
+        cam_heavy_vehicle_count   INTEGER,
         image_width               INTEGER,
         image_height              INTEGER,
         snapshot_s3_uri           TEXT
     );
     """,
+    ("ALTER TABLE dw.camera_cv_features ADD COLUMN IF NOT EXISTS cam_vehicle_count INTEGER;"),
+    ("ALTER TABLE dw.camera_cv_features ADD COLUMN IF NOT EXISTS cam_heavy_vehicle_count INTEGER;"),
     (
         "CREATE INDEX IF NOT EXISTS idx_camera_cv_cam_time "
         "ON dw.camera_cv_features (camera_id, captured_at DESC);"
@@ -670,6 +674,8 @@ class EnrichmentLoader:
                         "cam_edge_density": feats["cam_edge_density"],
                         "cam_fog_visibility_score": feats["cam_fog_visibility_score"],
                         "cam_road_clutter_score": feats["cam_road_clutter_score"],
+                        "cam_vehicle_count": feats.get("cam_vehicle_count"),
+                        "cam_heavy_vehicle_count": feats.get("cam_heavy_vehicle_count"),
                         "image_width": feats["image_width"],
                         "image_height": feats["image_height"],
                         "snapshot_s3_uri": s3_uri,
@@ -686,10 +692,12 @@ class EnrichmentLoader:
             INSERT INTO dw.camera_cv_features (
                 camera_id, captured_at, cam_brightness_mean, cam_contrast_std,
                 cam_edge_density, cam_fog_visibility_score, cam_road_clutter_score,
+                cam_vehicle_count, cam_heavy_vehicle_count,
                 image_width, image_height, snapshot_s3_uri
             ) VALUES (
                 :camera_id, :captured_at, :cam_brightness_mean, :cam_contrast_std,
                 :cam_edge_density, :cam_fog_visibility_score, :cam_road_clutter_score,
+                :cam_vehicle_count, :cam_heavy_vehicle_count,
                 :image_width, :image_height, :snapshot_s3_uri
             )
             """

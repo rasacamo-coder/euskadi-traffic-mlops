@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from PIL import Image, ImageDraw
+from PIL import Image
 from scipy.ndimage import laplace, sobel
 
 EARTH_RADIUS_KM = 6371.0
@@ -96,43 +96,6 @@ def extract_camera_cv_features(
             result["cam_road_clutter_score"] = round(min(1.0, veh_count / 15.0), 4)
 
     return result
-
-
-def render_camera_analysis(image_bytes: bytes) -> dict[str, bytes]:
-    """Render what the CV module 'sees': analyzed road area and detected edges (PNG bytes).
-
-    - ``roi_png``: the frame with the analyzed road area outlined and the ignored sky dimmed.
-    - ``edges_png``: dimmed grayscale frame with every detected edge pixel painted yellow.
-    """
-    arr, _, _ = _load_analysis_array(image_bytes)
-    luma, roi_top = _roi_luma(arr)
-    h, w = arr.shape[0], arr.shape[1]
-
-    roi_img = Image.fromarray(arr.astype(np.uint8))
-    shade = Image.new("RGBA", roi_img.size, (0, 0, 0, 0))
-    shade_draw = ImageDraw.Draw(shade)
-    shade_draw.rectangle([0, 0, w, roi_top], fill=(0, 0, 0, 150))
-    roi_img = Image.alpha_composite(roi_img.convert("RGBA"), shade)
-    draw = ImageDraw.Draw(roi_img)
-    draw.rectangle([1, roi_top, w - 2, h - 2], outline=(0, 230, 118, 255), width=3)
-    draw.text((6, max(roi_top - 14, 2)), "zona analizada", fill=(0, 230, 118, 255))
-
-    gx = sobel(luma, axis=1)
-    gy = sobel(luma, axis=0)
-    edges = np.hypot(gx, gy) > EDGE_THRESHOLD
-    gray_full = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
-    base = np.repeat((gray_full * 0.35)[:, :, None], 3, axis=2)
-    overlay = base.copy()
-    roi_view = overlay[roi_top:, :]
-    roi_view[edges] = np.array([255.0, 214.0, 0.0])
-    edges_img = Image.fromarray(np.clip(overlay, 0, 255).astype(np.uint8))
-
-    def _to_png(img: Image.Image) -> bytes:
-        buf = io.BytesIO()
-        img.convert("RGB").save(buf, format="PNG")
-        return buf.getvalue()
-
-    return {"roi_png": _to_png(roi_img), "edges_png": _to_png(edges_img)}
 
 
 def describe_camera_features(feats: dict[str, Any]) -> dict[str, str]:

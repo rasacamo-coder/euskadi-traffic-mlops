@@ -220,3 +220,77 @@ def test_congestion_endpoints_and_combined_prediction(monkeypatch) -> None:
     # Clean up congestion state so other tests stay isolated
     serving_state.congestion_model = None
     serving_state.meter_profiles = {}
+
+
+def test_unified_camera_and_corridor_endpoints(monkeypatch) -> None:
+    import io
+
+    from PIL import Image
+
+    from traffic_mlops.serving.schemas import CameraAnalysisResponse
+
+    mock_cams = pd.DataFrame(
+        [
+            {
+                "camera_id": "2_16",
+                "source_id": "2",
+                "camera_name": "CCTV 108 - Sabino Arana",
+                "road": "A-8",
+                "kilometer": 117.3,
+                "province": "BIZKAIA",
+                "url_image": "http://www.bizkaimove.com/camaras/cam17.jpg",
+                "latitude": 43.263,
+                "longitude": -2.935,
+            }
+        ]
+    )
+    monkeypatch.setattr(serving_app_module, "_load_cameras_catalog", lambda: mock_cams)
+    monkeypatch.setattr(
+        serving_app_module,
+        "_probe_live_camera_urls",
+        lambda urls, force_refresh=False: {u: True for u in urls},
+    )
+    monkeypatch.setattr(serving_state, "load_congestion_model", lambda: False)
+
+    class _DummyEnrichmentLoader:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def lookup_online_enrichment(self, **_kwargs) -> dict:
+            return {"temp_c": 12.5, "precip_mm": 0.0}
+
+    monkeypatch.setattr(serving_app_module, "EnrichmentLoader", _DummyEnrichmentLoader)
+
+    buf = io.BytesIO()
+    Image.new("RGB", (120, 80), (140, 140, 140)).save(buf, format="JPEG")
+    fake_analysis = CameraAnalysisResponse(
+        found=True,
+        camera_id="2_16",
+        camera_name="CCTV 108 - Sabino Arana",
+        road="A-8",
+        province="BIZKAIA",
+        url_image="http://www.bizkaimove.com/camaras/cam17.jpg",
+        cv_features={"cam_brightness_mean": 140.0, "cam_fog_visibility_score": 0.5},
+        yolo={"yolo_available": True, "vehicle_count": 3, "traffic_level": "Fluido"},
+        labels={"luz": "De día", "visibilidad": "Regular", "trafico": "Fluido (3 vehículos)"},
+    )
+    monkeypatch.setattr(
+        serving_app_module,
+        "_analyze_camera_candidate",
+        lambda cam, include_images=True: fake_analysis,
+    )
+
+    client = TestClient(app)
+
+    live_resp = client.get("/cameras/live?only_active=true")
+    assert live_resp.status_code == 200
+    assert len(live_resp.json()) == 1
+    assert live_resp.json()[0]["camera_id"] == "2_16"
+
+    ana_resp = client.get("/cameras/2_16/analyze?include_images=false")
+    assert ana_resp.status_code == 200
+    assert ana_resp.json()["yolo"]["vehicle_count"] == 3
+
+    corr_resp = client.get("/corridor/status?lat=43.263&lon=-2.935&province=BIZKAIA")
+    assert corr_resp.status_code == 200
+    assert corr_resp.json()["nearest_camera"]["camera_id"] == "2_16"

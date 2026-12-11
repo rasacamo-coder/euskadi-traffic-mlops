@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 import time
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -23,16 +25,24 @@ from traffic_mlops.serving.schemas import (
     ActiveMeterInfo,
     BatchPredictionRequest,
     BatchPredictionResponse,
+    CameraAnalysisResponse,
     CongestionDayResponse,
     CongestionInput,
     CongestionResponse,
+    CorridorStatusResponse,
     HealthResponse,
+    LiveCameraInfo,
     ModelInfoResponse,
     NearestCameraResponse,
     PredictionResponse,
     TrafficIncidenceInput,
 )
-from traffic_mlops.vision.camera_cv import extract_camera_cv_features, find_nearest_cameras
+from traffic_mlops.vision.camera_cv import (
+    describe_camera_features,
+    extract_camera_cv_features,
+    find_nearest_cameras,
+)
+from traffic_mlops.vision.yolo_detector import detect_vehicles, render_yolo_detections
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -438,4 +448,238 @@ def nearest_camera(
         url_image=cam.get("url_image"),
         distance_km=cam.get("distance_km"),
         cv_features=cv_feats,
+    )
+
+
+_LIVE_CAMERA_PROBE_CACHE: dict[str, Any] = {"ts": 0.0, "urls": {}}
+
+
+def _probe_live_camera_urls(urls: list[str], force_refresh: bool = False) -> dict[str, bool]:
+    now = time.time()
+    cached_urls: dict[str, bool] = _LIVE_CAMERA_PROBE_CACHE["urls"]
+    if (
+        not force_refresh
+        and cached_urls
+        and (now - float(_LIVE_CAMERA_PROBE_CACHE["ts"])) < 300.0
+        and all(u in cached_urls for u in urls)
+    ):
+        return cached_urls
+
+    def _head_check(url: str) -> tuple[str, bool]:
+        try:
+            r = requests.head(url, timeout=4, allow_redirects=True)
+            ct = str(r.headers.get("Content-Type") or "").lower()
+            cl = int(r.headers.get("Content-Length") or 0)
+            return url, (r.status_code == 200 and "image/" in ct and cl > 1000)
+        except Exception:
+            return url, False
+
+    results: dict[str, bool] = {}
+    with ThreadPoolExecutor(max_workers=15) as pool:
+        for url, ok in pool.map(_head_check, urls):
+            results[url] = ok
+
+    _LIVE_CAMERA_PROBE_CACHE["ts"] = now
+    _LIVE_CAMERA_PROBE_CACHE["urls"] = results
+    return results
+
+
+def _analyze_camera_candidate(
+    cam: dict[str, Any],
+    include_images: bool = True,
+) -> CameraAnalysisResponse | None:
+    url = cam.get("url_image")
+    if not url:
+        return None
+    try:
+        img_resp = requests.get(str(url), timeout=6)
+        img_resp.raise_for_status()
+        if "image/" not in str(img_resp.headers.get("Content-Type") or "").lower():
+            return None
+        img_bytes = img_resp.content
+    except Exception as exc:
+        logger.warning("Could not fetch camera image %s: %s", url, exc)
+        return None
+
+    yolo_res = detect_vehicles(img_bytes)
+    cv_feats = extract_camera_cv_features(img_bytes, use_yolo=False)
+    veh_count = int(yolo_res.get("vehicle_count", 0))
+    if yolo_res.get("yolo_available"):
+        cv_feats["cam_vehicle_count"] = veh_count
+        cv_feats["cam_heavy_vehicle_count"] = int(yolo_res.get("heavy_vehicles", 0))
+        cv_feats["cam_road_clutter_score"] = round(min(1.0, veh_count / 15.0), 4)
+
+    labels = describe_camera_features(cv_feats)
+    orig_b64: str | None = None
+    ann_b64: str | None = None
+    if include_images:
+        orig_b64 = base64.b64encode(img_bytes).decode("ascii")
+        if yolo_res.get("yolo_available"):
+            ann_png = render_yolo_detections(img_bytes, yolo_res.get("detections", []))
+            ann_b64 = base64.b64encode(ann_png).decode("ascii")
+
+    return CameraAnalysisResponse(
+        found=True,
+        camera_id=str(cam.get("camera_id") or ""),
+        camera_name=cam.get("camera_name"),
+        road=cam.get("road"),
+        kilometer=_clean_nan(cam.get("kilometer")),
+        province=cam.get("province"),
+        url_image=str(url),
+        distance_km=cam.get("distance_km"),
+        cv_features=cv_feats,
+        yolo={k: v for k, v in yolo_res.items() if k != "detections"},
+        labels=labels,
+        original_image_b64=orig_b64,
+        annotated_image_b64=ann_b64,
+    )
+
+
+@app.get("/cameras/live", response_model=list[LiveCameraInfo], tags=["Cameras"])
+def list_live_cameras(
+    only_active: bool = Query(default=True, description="Filtrar solo feeds con imagen activa"),
+    refresh: bool = Query(default=False, description="Forzar recomprobación HTTP"),
+) -> list[LiveCameraInfo]:
+    """Return Bizkaimove live camera catalog with active HTTP probe status."""
+    df = _load_cameras_catalog()
+    if df.empty:
+        return []
+
+    sub = df[
+        (df["source_id"].astype(str) == "2")
+        & df["url_image"].fillna("").astype(str).str.startswith("http")
+        & df["latitude"].notna()
+        & df["longitude"].notna()
+    ].copy()
+    if sub.empty:
+        return []
+
+    urls = sub["url_image"].astype(str).tolist()
+    status_map = _probe_live_camera_urls(urls, force_refresh=refresh)
+
+    items: list[LiveCameraInfo] = []
+    sub = sub.sort_values(["camera_name", "camera_id"], na_position="last")
+    for _, row in sub.iterrows():
+        url = str(row["url_image"])
+        is_live = bool(status_map.get(url, False))
+        if only_active and not is_live:
+            continue
+        km_val = row.get("kilometer")
+        km_clean = float(km_val) if km_val is not None and pd.notna(km_val) else None
+        items.append(
+            LiveCameraInfo(
+                camera_id=str(row["camera_id"]),
+                source_id=str(row.get("source_id") or ""),
+                camera_name=row.get("camera_name"),
+                road=row.get("road"),
+                kilometer=km_clean,
+                province=row.get("province"),
+                url_image=url,
+                latitude=float(row["latitude"]),
+                longitude=float(row["longitude"]),
+                is_live=is_live,
+            )
+        )
+    return items
+
+
+@app.get("/cameras/{camera_id}/analyze", response_model=CameraAnalysisResponse, tags=["Cameras"])
+def analyze_camera_by_id(
+    camera_id: str,
+    include_images: bool = Query(default=True, description="Devolver imágenes JPEG/PNG en base64"),
+) -> CameraAnalysisResponse:
+    """Download a live camera frame and run YOLOv8n + brightness/visibility metrics."""
+    df = _load_cameras_catalog()
+    if df.empty:
+        raise HTTPException(status_code=404, detail="Camera catalog unavailable.")
+
+    match = df[df["camera_id"].astype(str) == str(camera_id)]
+    if match.empty:
+        raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found.")
+
+    row = match.iloc[0].to_dict()
+    res = _analyze_camera_candidate(row, include_images=include_images)
+    if res is None:
+        return CameraAnalysisResponse(
+            found=False,
+            camera_id=str(row.get("camera_id") or ""),
+            camera_name=row.get("camera_name"),
+            road=row.get("road"),
+            province=row.get("province"),
+            url_image=row.get("url_image"),
+        )
+    return res
+
+
+@app.get("/corridor/status", response_model=CorridorStatusResponse, tags=["Inference"])
+def corridor_status(
+    lat: float = Query(..., description="Latitud WGS84"),
+    lon: float = Query(..., description="Longitud WGS84"),
+    province: str = Query(default="BIZKAIA", description="Provincia"),
+    hour: int = Query(default=12, ge=0, le=23),
+    day_of_week: int = Query(default=2, ge=0, le=6),
+    include_camera_image: bool = Query(default=False),
+) -> CorridorStatusResponse:
+    """Unified point check: Feature Store weather + congestion prediction + nearest YOLO camera."""
+    weather: dict[str, Any] = {}
+    try:
+        online = EnrichmentLoader(serving_state.settings).lookup_online_enrichment(
+            province=province,
+            lat=lat,
+            lon=lon,
+            hour=hour,
+        )
+        for key in ("temp_c", "precip_mm", "precip_3h_mm", "wind_gust_kmh"):
+            if key in online:
+                weather[key] = online[key]
+    except Exception as exc:
+        logger.debug("Weather lookup skipped in corridor_status: %s", exc)
+
+    congestion: dict[str, Any] | None = None
+    if not serving_state.is_congestion_loaded:
+        serving_state.load_congestion_model()
+    if serving_state.is_congestion_loaded:
+        meter_match = serving_state.find_nearest_profiled_meter(lat, lon, max_km=5.0)
+        if meter_match:
+            mid, dist_km = meter_match
+            pred = serving_state.predict_congestion_rows(
+                [
+                    {
+                        "meter_id": mid,
+                        "hour": hour,
+                        "slot_start_min": hour * 60,
+                        "day_of_week": day_of_week,
+                        **weather,
+                    }
+                ]
+            )[0]
+            congestion = {**pred, "distance_km": dist_km}
+
+    nearest_cam: CameraAnalysisResponse | None = None
+    try:
+        cams_df = _load_cameras_catalog()
+        candidates = find_nearest_cameras(
+            lat=lat,
+            lon=lon,
+            cameras_df=cams_df,
+            max_km=15.0,
+            require_image=True,
+            max_candidates=6,
+            prioritize_live_sources=True,
+        )
+        for cand in candidates:
+            analyzed = _analyze_camera_candidate(cand, include_images=include_camera_image)
+            if analyzed and analyzed.found:
+                nearest_cam = analyzed
+                break
+    except Exception as exc:
+        logger.debug("Camera lookup skipped in corridor_status: %s", exc)
+
+    return CorridorStatusResponse(
+        latitude=lat,
+        longitude=lon,
+        province=province,
+        weather=weather,
+        congestion=congestion,
+        nearest_camera=nearest_cam,
     )

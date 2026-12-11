@@ -171,3 +171,41 @@ class NearestCameraResponse(BaseModel):
     url_image: str | None = None
     distance_km: float | None = None
     cv_features: dict[str, float | int] | None = None
+
+
+class LiveCameraInfo(BaseModel):
+    camera_id: str
+    source_id: str | None = None
+    camera_name: str | None = None
+    road: str | None = None
+    kilometer: float | None = None
+    province: str | None = None
+    url_image: str | None = None
+    latitude: float
+    longitude: float
+    is_live: bool = True
+
+
+class CameraAnalysisResponse(BaseModel):
+    found: bool
+    camera_id: str | None = None
+    camera_name: str | None = None
+    road: str | None = None
+    kilometer: float | None = None
+    province: str | None = None
+    url_image: str | None = None
+    distance_km: float | None = None
+    cv_features: dict[str, Any] = Field(default_factory=dict)
+    yolo: dict[str, Any] = Field(default_factory=dict)
+    labels: dict[str, str] = Field(default_factory=dict)
+    original_image_b64: str | None = None
+    annotated_image_b64: str | None = None
+
+
+class CorridorStatusResponse(BaseModel):
+    latitude: float
+    longitude: float
+    province: str
+    weather: dict[str, Any] = Field(default_factory=dict)
+    congestion: dict[str, Any] | None = None
+    nearest_camera: CameraAnalysisResponse | None = None

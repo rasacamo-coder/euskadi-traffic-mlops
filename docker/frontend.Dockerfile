@@ -4,13 +4,10 @@ WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /opt/models \
-    && curl -fsSL https://huggingface.co/Kalray/yolov8/resolve/main/yolov8n.onnx -o /opt/models/yolov8n.onnx
-
-ENV YOLO_MODEL_PATH=/opt/models/yolov8n.onnx
+    && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml README.md /app/
+COPY .streamlit /app/.streamlit
 COPY src /app/src
 
 RUN pip install --no-cache-dir ".[frontend]"

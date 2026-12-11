@@ -66,8 +66,8 @@ flowchart LR
 | **Data Warehouse** | PostgreSQL 16 (Multi-DB) | `5432` | Bases `traffic_dw` (`dw.*` + Feature Store v2, `monitoring.*`), `mlflow` y `airflow` |
 | **Entrenamiento** | `scikit-learn` + `onnxruntime` (`YOLOv8n`) | — | Clasificador de severidad (`euskadi-traffic-severity`), regresor de velocidad/congestión (`euskadi-traffic-congestion`) y visión `YOLOv8n` en CPU |
 | **Model Tracking** | MLflow Tracking & Model Registry | `5000` | Comparativa de experimentos, versionado en MinIO y promoción automática de `@champion` |
-| **Serving** | FastAPI + Uvicorn | `8000` | API REST (`/predict`, `/predict/congestion`, `/predict/congestion/day`, `/meters/active`, `/cameras/nearest`, `/reload-model`) |
-| **Frontend** | Streamlit + Plotly | `8501` | Simulador combinado, mapa en tiempo real, **cámaras clicables con cajas YOLOv8n**, **curva 24h de velocidad/congestión** y Evidently |
+| **Serving** | FastAPI + Uvicorn | `8000` | Motor único ML + Visión (`/predict`, `/predict/congestion`, `/corridor/status`, `/cameras/live`, `/cameras/{id}/analyze`, `/meters/active`) |
+| **Frontend** | Streamlit + Plotly (3 vistas) | `8501` | Centro de Control unificado (Mapa Maestro clicable + Inspector YOLO/Velocidad), Simulador combinado y MLOps & Drift |
 | **Monitorización** | Evidently + Grafana | `3000` | Detección estadística de *Data Drift* (K-S, Chi-cuadrado) y dashboard aprovisionado como código |
 | **CI/CD** | GitHub Actions | — | `ci.yml` (`ruff`, `pytest`, `docker compose config`, build) y `cd.yml` (publicación en GHCR + smoke test) |
 
@@ -138,12 +138,11 @@ Por ello, el Data Warehouse conserva todo el histórico anual para monitorizaci�
 | 60 días | RandomForest | 0.5091 | **0.5207** | +0.0116 |
 
 ### ¿Cómo funciona el módulo de visión (`YOLOv8n` + métricas de luz/niebla)?
-[`yolo_detector.py`](src/traffic_mlops/vision/yolo_detector.py) ejecuta **YOLOv8n en formato ONNX (`onnxruntime` en CPU)** para detectar vehículos reales (**coches, motos, autobuses y camiones**, ignorando líneas del asfalto, señales o árboles), mientras [`camera_cv.py`](src/traffic_mlops/vision/camera_cv.py) calcula brillo y visibilidad en la mitad inferior de la calzada. La pestaña **📷 Cámaras YOLO** permite hacer clic directamente sobre cualquier punto del mapa, filtrar solo cámaras con imagen activa y ver las cajas detectadas sobre la foto en directo.
+[`yolo_detector.py`](src/traffic_mlops/vision/yolo_detector.py) ejecuta **YOLOv8n en formato ONNX (`onnxruntime` en CPU)** exclusivamente desde FastAPI (`/cameras/{id}/analyze` y `/corridor/status`) para detectar vehículos reales (**coches, motos, autobuses y camiones**, ignorando líneas del asfalto, señales o árboles), mientras [`camera_cv.py`](src/traffic_mlops/vision/camera_cv.py) calcula brillo y visibilidad en la mitad inferior de la calzada. El **Centro de Control** unificado permite hacer clic en cualquier punto del mapa (incidencia, cámara o sensor) e inspeccionar las detecciones en directo.
 
 ### Predicción de velocidad media y congestión (`euskadi-traffic-congestion`)
 Como valor agregado paralelo a la severidad, [`train_congestion.py`](src/traffic_mlops/training/train_congestion.py) entrena un modelo de regresión sobre lecturas reales de sensores de velocidad (`/flows`) y meteorología, evaluado por `MAE` (km/h) y `R²` en Walk-Forward CV:
-- En la pestaña **🚦 Velocidad & Congestión** puedes seleccionar cualquier sensor activo en el mapa y ver su **curva de velocidad estimada de 24 horas** comparada contra su velocidad libre (`p90`) y el índice de congestión (`FLUIDO` / `MODERADO` / `CONGESTIONADO`).
-- Cuando lanzas una predicción en el **Simulador de Incidencia** cerca de un sensor (`<= 5 km`), FastAPI combina automáticamente ambos modelos y devuelve tanto la **severidad** como la **velocidad/congestión estimada** en ese tramo.
+- Desde el **Centro de Control** (clicando cualquier sensor del mapa) o desde el **Simulador «Qué pasaría si...»**, puedes ver la **velocidad estimada (km/h)**, la **curva de 24 horas** comparada contra su flujo libre (`p90`) y el índice de congestión (`FLUIDO` / `MODERADO` / `CONGESTIONADO`), enriqueciendo automáticamente la predicción de severidad cuando hay un sensor a `<= 5 km`.
 
 ---
 
