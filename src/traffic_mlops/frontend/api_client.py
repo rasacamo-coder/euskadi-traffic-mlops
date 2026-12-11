@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Any
 
 import boto3
@@ -74,12 +75,26 @@ def get_s3_client():
 
 
 @st.cache_data(ttl=120, show_spinner=False)
-def fetch_and_score_live_incidences(max_pages: int = 4) -> tuple[pd.DataFrame, str | None]:
-    """Fetch current Open Data Euskadi incidences and score them via FastAPI batch."""
+def fetch_and_score_live_incidences(max_pages: int = 15) -> tuple[pd.DataFrame, str | None]:
+    """Fetch today's Open Data Euskadi incidences and score them via FastAPI batch."""
+    client = EuskadiTrafficClient()
     try:
-        raw_items = EuskadiTrafficClient().fetch_current_incidences(max_pages=max_pages)
+        raw_items = client.fetch_incidences_by_date(date.today(), max_pages=max_pages)
+        if not raw_items:
+            raw_items = client.fetch_current_incidences(max_pages=min(max_pages, 10))
     except Exception as exc:
         return pd.DataFrame(), f"Error consultando Open Data Euskadi: {exc}"
+
+    seen_ids: set[str] = set()
+    deduped_items: list[dict[str, Any]] = []
+    for item in raw_items:
+        inc_id = str(item.get("incidenceId") or "").strip()
+        if inc_id and inc_id in seen_ids:
+            continue
+        if inc_id:
+            seen_ids.add(inc_id)
+        deduped_items.append(item)
+    raw_items = deduped_items
 
     if not raw_items:
         return pd.DataFrame(), None
@@ -160,6 +175,22 @@ def fetch_nearest_camera_analysis(lat: float, lon: float, max_km: float = 3.0) -
     """Query the decoupled Vision/YOLO API for the closest active CCTV camera."""
     path = f"/nearest-analyze?lat={lat:.5f}&lon={lon:.5f}&max_km={max_km:.1f}&include_images=true"
     return call_vision_api(path, timeout=20)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def fetch_active_cameras() -> pd.DataFrame:
+    """Fetch verified live Euskadi cameras catalog from vision-api."""
+    ok, data = call_vision_api("/cameras/active", timeout=15)
+    if not ok or not isinstance(data, dict):
+        return pd.DataFrame()
+    cams = data.get("cameras") or []
+    return pd.DataFrame(cams) if cams else pd.DataFrame()
+
+
+@st.cache_data(ttl=90, show_spinner=False)
+def fetch_camera_analysis_by_id(camera_id: str) -> tuple[bool, Any]:
+    """Analyze one specific camera selected directly on the map."""
+    return call_vision_api(f"/cameras/{camera_id}/analyze?include_images=true", timeout=20)
 
 
 def load_monitoring_snapshot() -> dict[str, Any]:

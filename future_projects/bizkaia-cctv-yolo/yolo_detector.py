@@ -254,12 +254,35 @@ def _get_ort_session(model_path_str: str) -> Any:
     )
 
 
+def _merge_detections_by_class(
+    detections: list[dict[str, Any]],
+    iou_threshold: float,
+) -> list[dict[str, Any]]:
+    """Run per-class NMS to merge full-frame and road-ROI detections without duplicates."""
+    if not detections:
+        return []
+    merged: list[dict[str, Any]] = []
+    by_cls: dict[int, list[dict[str, Any]]] = {}
+    for det in detections:
+        by_cls.setdefault(int(det.get("class_id", 2)), []).append(det)
+
+    for cls_dets in by_cls.values():
+        boxes = np.array([d["bbox"] for d in cls_dets], dtype=np.float32)
+        scores = np.array([float(d["confidence"]) for d in cls_dets], dtype=np.float32)
+        for idx in nms_numpy(boxes, scores, iou_threshold=iou_threshold):
+            merged.append(cls_dets[idx])
+
+    merged.sort(key=lambda d: float(d.get("confidence", 0.0)), reverse=True)
+    return merged
+
+
 def detect_vehicles(
     image_bytes: bytes,
     conf_threshold: float | None = None,
     iou_threshold: float | None = None,
+    use_road_roi: bool = True,
 ) -> dict[str, Any]:
-    """Run CPU YOLOv8n ONNX inference on camera image bytes and summarize detected vehicles."""
+    """Run CPU YOLOv8n ONNX inference with optional lower road-ROI second pass."""
     conf = (
         float(os.getenv("YOLO_CONF_THRESHOLD", "0.25"))
         if conf_threshold is None
@@ -277,11 +300,21 @@ def detect_vehicles(
         input_name = session.get_inputs()[0].name
 
         with Image.open(io.BytesIO(image_bytes)) as img:
-            orig_w, orig_h = img.size
-            tensor, scale, pad_x, pad_y = letterbox_image(img, YOLO_INPUT_SIZE)
+            rgb_img = img.convert("RGB")
+            orig_w, orig_h = rgb_img.size
+            tensor, scale, pad_x, pad_y = letterbox_image(rgb_img, YOLO_INPUT_SIZE)
+
+            roi_tuple: tuple[np.ndarray, float, int, int, int, int] | None = None
+            if use_road_roi and orig_h >= 180:
+                y_offset = int(orig_h * 0.28)
+                roi_h = orig_h - y_offset
+                if roi_h >= 100:
+                    roi_img = rgb_img.crop((0, y_offset, orig_w, orig_h))
+                    r_tensor, r_scale, r_padx, r_pady = letterbox_image(roi_img, YOLO_INPUT_SIZE)
+                    roi_tuple = (r_tensor, r_scale, r_padx, r_pady, y_offset, roi_h)
 
         outputs = session.run(None, {input_name: tensor})
-        detections = decode_yolov8_output(
+        full_dets = decode_yolov8_output(
             raw_output=outputs[0],
             orig_w=orig_w,
             orig_h=orig_h,
@@ -291,9 +324,31 @@ def detect_vehicles(
             conf_threshold=conf,
             iou_threshold=iou,
         )
+
+        combined = list(full_dets)
+        if roi_tuple is not None:
+            r_tensor, r_scale, r_padx, r_pady, y_offset, roi_h = roi_tuple
+            roi_outputs = session.run(None, {input_name: r_tensor})
+            roi_dets = decode_yolov8_output(
+                raw_output=roi_outputs[0],
+                orig_w=orig_w,
+                orig_h=roi_h,
+                scale=r_scale,
+                pad_x=r_padx,
+                pad_y=r_pady,
+                conf_threshold=conf,
+                iou_threshold=iou,
+            )
+            for det in roi_dets:
+                x1, y1, x2, y2 = det["bbox"]
+                det["bbox"] = [x1, y1 + y_offset, x2, y2 + y_offset]
+                combined.append(det)
+
+        detections = _merge_detections_by_class(combined, iou_threshold=iou)
         summary = summarize_vehicle_detections(detections)
         return {
             "yolo_available": True,
+            "roi_assisted": roi_tuple is not None,
             "detections": detections,
             **summary,
         }
@@ -303,6 +358,7 @@ def detect_vehicles(
         )
         return {
             "yolo_available": False,
+            "roi_assisted": False,
             "detections": [],
             "vehicle_count": 0,
             "cars": 0,

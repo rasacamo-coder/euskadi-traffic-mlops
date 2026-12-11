@@ -1,4 +1,4 @@
-"""View 1: Live Traffic Map, Probability Breakdown & On-Demand YOLO Camera Inspector."""
+"""View 1: Live Traffic Map with Camera Pins, Probability Inspector & Side-by-Side YOLO."""
 
 from __future__ import annotations
 
@@ -7,10 +7,13 @@ from typing import Any
 
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 
 from traffic_mlops.frontend.api_client import (
+    fetch_active_cameras,
     fetch_and_score_live_incidences,
+    fetch_camera_analysis_by_id,
     fetch_nearest_camera_analysis,
 )
 from traffic_mlops.frontend.styles import (
@@ -29,7 +32,7 @@ FOCUS_OPTIONS = [
 ]
 
 
-def _extract_selected_inc_key(event: Any) -> str | None:
+def _extract_clicked_token(event: Any) -> str | None:
     if event is None:
         return None
     sel = event.get("selection") if isinstance(event, dict) else getattr(event, "selection", None)
@@ -58,25 +61,18 @@ def _clarity_cue(confidence_pct: float) -> str:
 
 
 def _pick_default_inc_key(geo: pd.DataFrame) -> str:
-    biz_priority = geo[
-        (geo["Provincia"] == "BIZKAIA") & (geo["Prediccion"].isin(["MEDIA", "ALTA"]))
-    ]
-    if not biz_priority.empty:
-        return str(biz_priority.iloc[0]["inc_key"])
-    biz = geo[geo["Provincia"] == "BIZKAIA"]
-    if not biz.empty:
-        return str(biz.iloc[0]["inc_key"])
-    return str(geo.iloc[0]["inc_key"])
+    road_non_routine = geo[~geo["Tipo"].isin(ROUTINE_TYPES)]
+    pool = road_non_routine if not road_non_routine.empty else geo
+    med_alta = pool[pool["Prediccion"].isin(["MEDIA", "ALTA"])]
+    if not med_alta.empty:
+        return str(med_alta.iloc[0]["inc_key"])
+    return str(pool.iloc[0]["inc_key"])
 
 
 def _render_visual_inspector(row: pd.Series) -> None:
-    lat = row.get("lat")
-    lon = row.get("lon")
-    if lat is None or lon is None or pd.isna(lat) or pd.isna(lon):
-        st.info("Esta incidencia no incluye coordenadas GPS para buscar camara cercana.")
-        return
-
     st.markdown("##### Verificacion visual (API YOLO bajo demanda)")
+    override_cam_id = st.session_state.get("selected_cam_override")
+
     c_rad, c_btn = st.columns([1.4, 1])
     radius_km = c_rad.selectbox(
         "Radio de camara",
@@ -86,11 +82,29 @@ def _render_visual_inspector(row: pd.Series) -> None:
     )
     if c_btn.button("Refrescar foto", width="stretch"):
         fetch_nearest_camera_analysis.clear()
+        fetch_camera_analysis_by_id.clear()
 
-    with st.spinner("Consultando camara cercana y detecciones YOLO..."):
-        ok_cam, cam_data = fetch_nearest_camera_analysis(
-            float(lat), float(lon), max_km=float(radius_km)
-        )
+    if override_cam_id:
+        c_back, _ = st.columns([1.6, 1])
+        if c_back.button("Volver a camara cercana de la incidencia", width="stretch"):
+            st.session_state["selected_cam_override"] = None
+            st.rerun()
+
+        with st.spinner(f"Analizando camara {override_cam_id} con YOLOv8n..."):
+            ok_cam, cam_data = fetch_camera_analysis_by_id(str(override_cam_id))
+    else:
+        lat = row.get("lat")
+        lon = row.get("lon")
+        if lat is None or lon is None or pd.isna(lat) or pd.isna(lon):
+            st.info(
+                "Esta incidencia no incluye coordenadas GPS. "
+                "Puedes clicar cualquier icono de camara en el mapa para verla en directo."
+            )
+            return
+        with st.spinner("Consultando camara cercana y detecciones YOLO..."):
+            ok_cam, cam_data = fetch_nearest_camera_analysis(
+                float(lat), float(lon), max_km=float(radius_km)
+            )
 
     if not ok_cam or not isinstance(cam_data, dict):
         st.warning("Servicio de vision YOLO (:8001) no disponible en este instante.")
@@ -98,8 +112,7 @@ def _render_visual_inspector(row: pd.Series) -> None:
 
     if not cam_data.get("found"):
         reason = cam_data.get("reason") or (
-            f"Sin camara publica con imagen activa a menos de {radius_km:.0f} km "
-            "de esta incidencia."
+            f"Sin camara publica con imagen activa a menos de {radius_km:.0f} km."
         )
         st.info(reason)
         return
@@ -108,14 +121,18 @@ def _render_visual_inspector(row: pd.Series) -> None:
     yolo = cam_data.get("yolo") or {}
     cam_name = cam_data.get("camera_name") or cam_data.get("camera_id")
     dist_km = cam_data.get("distance_km")
+    dist_txt = (
+        "Seleccion directa en el mapa"
+        if override_cam_id
+        else f"a <strong>{dist_km} km</strong> de la incidencia"
+    )
 
     st.markdown(
         f"""
         <div class="section-card" style="padding:0.75rem 0.9rem;margin-bottom:0.55rem;">
           <div style="font-weight:700;color:#0f172a;font-size:0.9rem;">{cam_name}</div>
           <div style="color:#475569;font-size:0.8rem;margin-top:0.15rem;">
-            {cam_data.get("road", "-")} · {cam_data.get("province", "-")} ·
-            a <strong>{dist_km} km</strong> de la incidencia
+            {cam_data.get("road", "-")} · {cam_data.get("province", "-")} · {dist_txt}
           </div>
           <div style="color:#0f172a;font-size:0.82rem;margin-top:0.35rem;">
             Trafico visual: <strong>{labels.get("trafico", "-")}</strong>
@@ -132,24 +149,87 @@ def _render_visual_inspector(row: pd.Series) -> None:
     m2.metric("Coches", int(yolo.get("cars") or 0))
     m3.metric("Pesados", int(yolo.get("heavy_vehicles") or 0))
 
-    view_mode = st.radio(
-        "Vista de camara",
-        ["Con detecciones YOLO", "Foto original"],
-        horizontal=True,
-        label_visibility="collapsed",
+    orig_b64 = cam_data.get("original_image_b64")
+    yolo_b64 = cam_data.get("annotated_image_b64")
+    if orig_b64 or yolo_b64:
+        col_orig, col_yolo = st.columns(2)
+        with col_orig:
+            if orig_b64:
+                st.caption("Foto original")
+                st.image(base64.b64decode(orig_b64), width="stretch")
+        with col_yolo:
+            if yolo_b64:
+                roi_txt = " (con enfoque ROI)" if yolo.get("roi_assisted") else ""
+                st.caption(f"Detecciones YOLOv8n{roi_txt}")
+                st.image(base64.b64decode(yolo_b64), width="stretch")
+
+
+def _build_map_figure(geo: pd.DataFrame, cams_df: pd.DataFrame, show_cameras: bool) -> go.Figure:
+    fig = go.Figure()
+
+    for sev in ["BAJA", "MEDIA", "ALTA"]:
+        sub = geo[geo["Prediccion"] == sev]
+        if sub.empty:
+            continue
+        custom = [f"inc:{k}" for k in sub["inc_key"].tolist()]
+        hover = [
+            f"<b>{r['Carretera']} ({r['Provincia']})</b><br>"
+            f"Tipo: {r['Tipo']} · Causa: {r['Causa']}<br>"
+            f"Oficial: {r['Nivel oficial']} | Predicho: {r['Prediccion']} "
+            f"({r['Confianza (%)']:.1f}%)"
+            for _, r in sub.iterrows()
+        ]
+        fig.add_trace(
+            go.Scattermap(
+                lat=sub["lat"],
+                lon=sub["lon"],
+                mode="markers",
+                name=f"Incidencia {sev}",
+                marker={"size": 12, "color": SEVERITY_COLORS[sev], "opacity": 0.92},
+                customdata=custom,
+                hovertext=hover,
+                hoverinfo="text",
+            )
+        )
+
+    if show_cameras and not cams_df.empty:
+        cam_custom = [f"cam:{cid}" for cid in cams_df["camera_id"].tolist()]
+        cam_hover = [
+            f"<b>Camara: {r['camera_name']}</b><br>"
+            f"Via: {r['road']} · Provincia: {r['province']}<br>"
+            f"Clic para analizar con YOLOv8n"
+            for _, r in cams_df.iterrows()
+        ]
+        fig.add_trace(
+            go.Scattermap(
+                lat=cams_df["latitude"],
+                lon=cams_df["longitude"],
+                mode="markers+text",
+                name=f"Camaras ({len(cams_df)})",
+                marker={"size": 17, "color": "#1e293b", "opacity": 0.85},
+                text=["📷"] * len(cams_df),
+                textposition="middle center",
+                textfont={"size": 10},
+                customdata=cam_custom,
+                hovertext=cam_hover,
+                hoverinfo="text",
+            )
+        )
+
+    fig.update_layout(
+        map={
+            "style": "carto-positron",
+            "center": {"lat": 43.06, "lon": -2.62},
+            "zoom": 8.05,
+        }
     )
-    img_b64 = (
-        cam_data.get("annotated_image_b64")
-        if view_mode == "Con detecciones YOLO"
-        else cam_data.get("original_image_b64")
-    )
-    if img_b64:
-        st.image(base64.b64decode(img_b64), width="stretch")
+    apply_clean_plotly_layout(fig, height=480, legend_below=True)
+    return fig
 
 
 def render_live_traffic(model_info: dict[str, Any]) -> None:
-    """Render live Open Data Euskadi map, interactive inspector, and comparison table."""
-    df, err = fetch_and_score_live_incidences(max_pages=4)
+    """Render live Open Data Euskadi map, camera pins, inspector, and comparison table."""
+    df, err = fetch_and_score_live_incidences(max_pages=15)
     if err:
         st.error(err)
         return
@@ -158,15 +238,18 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
         return
 
     # Compact filter bar
-    f1, f2, f3, f4 = st.columns([1.2, 1.8, 1.5, 0.8])
+    f1, f2, f3, f4, f5 = st.columns([1.05, 1.5, 1.35, 1.25, 0.75])
     provs = ["Todas"] + sorted(df["Provincia"].dropna().unique().tolist())
     sel_prov = f1.selectbox("Provincia", provs)
     sel_focus = f2.selectbox("Foco", FOCUS_OPTIONS)
     has_non_routine = bool((~df["Tipo"].isin(ROUTINE_TYPES)).any())
     exclude_routine = f3.checkbox("Excluir puertos y vialidad invernal", value=has_non_routine)
-    if f4.button("Actualizar", width="stretch"):
+    show_cameras = f4.checkbox("Mostrar camaras en el mapa", value=True)
+    if f5.button("Actualizar", width="stretch"):
         fetch_and_score_live_incidences.clear()
+        fetch_active_cameras.clear()
         fetch_nearest_camera_analysis.clear()
+        fetch_camera_analysis_by_id.clear()
         st.rerun()
 
     filtered = df.copy()
@@ -181,6 +264,10 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
     elif sel_focus == "Solo etiquetadas":
         filtered = filtered[filtered["Oficial"].notna()]
     filtered = filtered.reset_index(drop=True)
+
+    cams_df = fetch_active_cameras() if show_cameras else pd.DataFrame()
+    if show_cameras and not cams_df.empty and sel_prov != "Todas":
+        cams_df = cams_df[cams_df["province"] == sel_prov].reset_index(drop=True)
 
     # Top KPI strip
     total_n = len(filtered)
@@ -229,36 +316,14 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
 
     geo = filtered.dropna(subset=["lat", "lon"]).reset_index(drop=True)
 
-    # Main interactive workspace: clean map + right inspector
-    col_map, col_inspector = st.columns([1.35, 1])
+    # Main interactive workspace: map (incidences + camera pins) + right inspector
+    col_map, col_inspector = st.columns([1.25, 1])
     with col_map:
-        st.markdown("#### Mapa de incidencias en tiempo real")
-        if geo.empty:
+        st.markdown("#### Mapa de incidencias y camaras activas")
+        if geo.empty and cams_df.empty:
             st.info("Ninguna de las incidencias filtradas incluye coordenadas GPS.")
         else:
-            fig_map = px.scatter_map(
-                geo,
-                lat="lat",
-                lon="lon",
-                color="Prediccion",
-                color_discrete_map=SEVERITY_COLORS,
-                category_orders={"Prediccion": ["BAJA", "MEDIA", "ALTA"]},
-                custom_data=["inc_key"],
-                hover_name="Carretera",
-                hover_data=[
-                    "Provincia",
-                    "Municipio",
-                    "Tipo",
-                    "Causa",
-                    "Nivel oficial",
-                    "Confianza (%)",
-                ],
-                zoom=8.05,
-                center={"lat": 43.06, "lon": -2.62},
-                map_style="carto-positron",
-            )
-            fig_map.update_traces(marker={"size": 12, "opacity": 0.9})
-            apply_clean_plotly_layout(fig_map, height=470, legend_below=True)
+            fig_map = _build_map_figure(geo, cams_df, show_cameras=show_cameras)
             event = st.plotly_chart(
                 fig_map,
                 key="live_inc_map",
@@ -267,19 +332,21 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
                 width="stretch",
             )
             st.caption(
-                "Haz clic en cualquier punto del mapa (o seleccionalo a la derecha) "
-                "para ver sus probabilidades y buscar la camara mas cercana."
+                "Haz clic en cualquier incidencia (punto de color) o camara (icono negro) "
+                "para inspeccionar probabilidades y detecciones YOLOv8n en directo."
             )
 
-            clicked_key = _extract_selected_inc_key(event)
-            valid_keys = set(geo["inc_key"].tolist())
-            if (
-                clicked_key
-                and clicked_key in valid_keys
-                and clicked_key != st.session_state.get("last_map_click")
-            ):
-                st.session_state["last_map_click"] = clicked_key
-                st.session_state["inc_selector"] = clicked_key
+            clicked_token = _extract_clicked_token(event)
+            if clicked_token and clicked_token != st.session_state.get("last_map_token"):
+                st.session_state["last_map_token"] = clicked_token
+                if clicked_token.startswith("inc:"):
+                    inc_k = clicked_token.split("inc:", 1)[1]
+                    if inc_k in set(geo["inc_key"].tolist()):
+                        st.session_state["inc_selector"] = inc_k
+                        st.session_state["selected_cam_override"] = None
+                elif clicked_token.startswith("cam:"):
+                    cam_id = clicked_token.split("cam:", 1)[1]
+                    st.session_state["selected_cam_override"] = cam_id
 
     with col_inspector:
         st.markdown("#### Inspector de incidencia y verificacion visual")
@@ -302,6 +369,13 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
             format_func=lambda k: labels_by_key.get(k, k),
         )
         sel_row = inspect_df[inspect_df["inc_key"] == selected_key].iloc[0]
+
+        if str(sel_row["Tipo"]) in ROUTINE_TYPES:
+            st.warning(
+                "Aviso fuera de distribucion del modelo: el clasificador excluye "
+                "'Puertos de montaña' y 'Vialidad invernal' del entrenamiento, por lo que "
+                "su prediccion en este tipo no esta calibrada."
+            )
 
         conf_pct = float(sel_row["Confianza (%)"])
         clue = _clarity_cue(conf_pct)

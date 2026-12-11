@@ -44,7 +44,7 @@ else:
     core_pill = status_pill_html("API Core no disponible", ok=False)
 
 if ok_vision and isinstance(vision_health, dict) and vision_health.get("yolo_model_exists"):
-    cams_n = int(vision_health.get("cameras_cached") or 0)
+    cams_n = int(vision_health.get("active_cameras") or vision_health.get("cameras_cached") or 0)
     vision_pill = status_pill_html(f"Vision YOLO activa ({cams_n} camaras)", ok=True)
 elif ok_vision:
     vision_pill = status_pill_html("Vision API sin pesos YOLO", ok=False)
@@ -80,6 +80,23 @@ with st.sidebar:
     st.markdown(core_pill, unsafe_allow_html=True)
     st.markdown("<div style='height:0.35rem'></div>", unsafe_allow_html=True)
     st.markdown(vision_pill, unsafe_allow_html=True)
+
+    st.markdown('<div class="sidebar-section">Servicios</div>', unsafe_allow_html=True)
+    st.markdown(
+        """
+        <div style="font-size:0.84rem;line-height:1.75;">
+          <a href="http://localhost:5000" target="_blank">MLflow Registry (:5000)</a><br>
+          <a href="http://localhost:8080" target="_blank">Apache Airflow (:8080)</a><br>
+          <a href="http://localhost:8000/docs" target="_blank">FastAPI Core (:8000/docs)</a><br>
+          <a href="http://localhost:8001/docs" target="_blank">Vision API YOLO (:8001/docs)</a><br>
+          <a href="http://localhost:3000/d/euskadi-traffic-mlops" target="_blank">
+            Grafana Drift (:3000)
+          </a><br>
+          <a href="http://localhost:9001" target="_blank">MinIO Console (:9001)</a>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 st.markdown(
     f"""

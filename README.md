@@ -69,8 +69,8 @@ flowchart LR
 | **Entrenamiento** | `scikit-learn` | — | Clasificador de severidad (`euskadi-traffic-severity`) sobre 22 variables (`v2_weather`) con Walk-Forward CV |
 | **Model Tracking** | MLflow Tracking & Model Registry | `5000` | Comparativa de experimentos, versionado en MinIO y promoción automática de `@champion` |
 | **Serving** | FastAPI + Uvicorn | `8000` | 5 endpoints limpios (`/health`, `/model-info`, `/reload-model`, `/predict`, `/predict/batch`) con enriquecimiento climático online |
-| **Visión bajo demanda** | Microservicio FastAPI + YOLOv8n (`vision-api`) | `8001` | API desacoplada en `future_projects/bizkaia-cctv-yolo/` para consultar e inspeccionar la cámara más cercana al clicar una incidencia |
-| **Frontend** | Streamlit + Plotly (menú lateral, 4 vistas) | `8501` | Menú lateral ordenado: `Inicio`, `Mapa en vivo` (mapa clicable + inspector visual), `Simulador` y `Monitorizacion MLOps` con Grafana embebido |
+| **Visión bajo demanda** | Microservicio FastAPI + YOLOv8n (`vision-api`) | `8001` | API desacoplada en `future_projects/bizkaia-cctv-yolo/` con ~245 cámaras verificadas en Araba, Bizkaia y Gipuzkoa y detección ROI-asistida |
+| **Frontend** | Streamlit + Plotly (menú lateral, 4 vistas) | `8501` | Menú lateral con accesos directos a servicios: `Inicio`, `Mapa en vivo` (incidencias + pines de cámaras + foto original/YOLO en paralelo), `Simulador` y `Monitorizacion MLOps` |
 | **Monitorización** | Evidently + Grafana | `3000` | Detección estadística de *Data Drift* (K-S, Chi-cuadrado), dashboard aprovisionado y embebido en `Monitorizacion MLOps` |
 | **CI/CD** | GitHub Actions | — | `ci.yml` (`ruff`, `pytest`, `docker compose config`, build) y `cd.yml` (publicación en GHCR + smoke test) |
 
@@ -93,7 +93,7 @@ El pipeline de entrenamiento ([train.py](src/traffic_mlops/training/train.py) y 
 
 Durante la auditoría geoespacial del proyecto se comprobó que los 21 aforadores de tráfico urbano disponibles en la API cubren únicamente Bilbao (< 2 % de las incidencias de carretera dentro de 1 km) y que las cámaras con imagen activa corresponden solo a Bizkaia (18 % dentro de 1 km). Para mantener el núcleo MLOps cohesionado en todo Euskadi, esos dos módulos experimentales se extrajeron de forma independiente:
 
-- [`future_projects/bizkaia-cctv-yolo/`](future_projects/bizkaia-cctv-yolo/README.md): microservicio independiente (`vision-api` en el puerto `8001`) con `YOLOv8n` ONNX para inspección visual bajo demanda de la cámara pública más cercana cuando el usuario selecciona una incidencia en el mapa.
+- [`future_projects/bizkaia-cctv-yolo/`](future_projects/bizkaia-cctv-yolo/README.md): microservicio independiente (`vision-api` en el puerto `8001`) con `YOLOv8n` ONNX en dos pasadas (imagen completa + ROI inferior de calzada) sobre cámaras activas de Trafikoa (`apps.trafikoa.euskadi.eus`), Bizkaimove y Vitoria-Gasteiz.
 - [`future_projects/bilbao-urban-speed/`](future_projects/bilbao-urban-speed/README.md): modelo de regresión de velocidad y congestión urbana sobre aforadores de Bilbao.
 - Rama Git histórica completa antes de la refactorización: `archive/experimental-vision-and-speed`.
 

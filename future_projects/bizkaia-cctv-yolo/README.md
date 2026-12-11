@@ -1,17 +1,19 @@
-# Bizkaia CCTV Vision & YOLOv8n Vehicle Counter (`vision-api`)
+# Euskadi CCTV Vision & YOLOv8n Vehicle Counter (`vision-api`)
 
-Microservicio FastAPI independiente para inspección visual bajo demanda con **YOLOv8n ONNX** sobre cámaras públicas de Open Data Euskadi / Bizkaimove, desacoplado del núcleo MLOps de severidad.
+Microservicio FastAPI independiente para inspección visual bajo demanda con **YOLOv8n ONNX** sobre ~247 cámaras activas en **Araba, Bizkaia y Gipuzkoa**, desacoplado del núcleo MLOps de severidad.
 
-## Por qué corre como servicio separado (`:8001`)
-- No contamina el entrenamiento ni la latencia de `api` (`:8000`), mantiene las imágenes del núcleo (`api`, `airflow`, `frontend`) libres de `onnxruntime`/`pillow`/`pyproj`, y evita llenar el mapa principal con cientos de marcadores de cámaras.
-- Las cámaras con imagen activa corresponden mayoritariamente a `sourceId=2` (Bizkaimove, Bizkaia), por lo que responden únicamente bajo demanda cuando el usuario selecciona una incidencia en el mapa dentro del radio configurado (`2–5 km`).
+## Qué resuelve respecto al catálogo base de Open Data Euskadi
+- La API oficial devuelve URLs heredadas (`www.trafikoa.eus` / `www.trafikoa.net`) que hoy devuelven `404` o error SSL; el microservicio las resuelve automáticamente contra `https://apps.trafikoa.euskadi.eus/static/files/tr/camaras/{id}.jpg` (140 cámaras operativas en todo Euskadi).
+- Reproyecta UTM `EPSG:25830` → `WGS84`, completa las URLs faltantes de Bizkaimove (`https://www.bizkaimove.eus/camaras/cam{id}.jpg`), incorpora las cámaras activas de Vitoria-Gasteiz (`sourceId=6`) y verifica en paralelo cuáles devuelven imagen real (`active_df`).
 
 ## Contenido del directorio
-- `app.py`: API FastAPI con caché de catálogo en memoria (TTL 6 h, reproyección UTM `EPSG:25830` → `WGS84`) y endpoints:
+- `app.py`: API FastAPI con caché de catálogo verificada (TTL 6 h) y endpoints:
   - `GET /health`
+  - `GET /cameras/active`
+  - `GET /cameras/{camera_id}/analyze?include_images=true`
   - `GET /nearest-analyze?lat=...&lon=...&max_km=3.0&include_images=true`
-- `yolo_detector.py`: preprocesado letterbox, NMS en NumPy, decodificación de tensor YOLOv8n ONNX en CPU (`coche`, `moto`, `autobus`, `camion`) y renderizado de cajas con Pillow.
-- `camera_cv.py`: métricas ligeras de iluminación/niebla (Sobel + Laplaciano), búsqueda Haversine (`find_nearest_cameras`) y etiquetas legibles.
+- `yolo_detector.py`: inferencia CPU YOLOv8n ONNX en dos pasadas (imagen completa + enfoque automático sobre el 72 % inferior de la calzada con fusión NMS por clase) y renderizado de cajas con Pillow.
+- `camera_cv.py`: telemetría paralela de iluminación/niebla (Sobel + Laplaciano), búsqueda Haversine y etiquetas legibles.
 - `Dockerfile` y `requirements.txt`: imagen aislada con pesos `yolov8n.onnx` pre-descargados.
 
 ## Ejecución autónoma

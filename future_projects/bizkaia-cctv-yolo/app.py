@@ -1,4 +1,4 @@
-"""Standalone on-demand Vision/YOLO microservice for nearest-camera inspection."""
+"""Standalone on-demand Vision/YOLO microservice across all live Euskadi CCTV cameras."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import logging
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ from camera_cv import (
     extract_camera_cv_features,
     find_nearest_cameras,
 )
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, HTTPException, Query
 from PIL import Image
 from pyproj import Transformer
 from yolo_detector import DEFAULT_YOLO_MODEL_PATH, detect_vehicles, render_yolo_detections
@@ -39,12 +40,16 @@ EUSKADI_LON_MIN = -3.5
 EUSKADI_LON_MAX = -1.6
 
 _CATALOG_LOCK = threading.Lock()
-_CATALOG_CACHE: dict[str, Any] = {"df": pd.DataFrame(), "expires_at": 0.0}
+_CATALOG_CACHE: dict[str, Any] = {
+    "all_df": pd.DataFrame(),
+    "active_df": pd.DataFrame(),
+    "expires_at": 0.0,
+}
 
 app = FastAPI(
     title="Euskadi Traffic Vision API",
-    description="On-demand CCTV lookup and YOLOv8n vehicle detection microservice.",
-    version="0.1.0",
+    description="On-demand CCTV catalog and ROI-assisted YOLOv8n vehicle detection microservice.",
+    version="0.2.0",
 )
 
 
@@ -68,7 +73,6 @@ def _reproject_coords(lat_raw: Any, lon_raw: Any) -> tuple[float | None, float |
     if lat_f is None or lon_f is None:
         return None, None
 
-    # Bizkaimove (sourceId=2) returns UTM Zone 30N coordinates
     if abs(lat_f) > 90.0 or abs(lon_f) > 90.0:
         lon_wgs, lat_wgs = _utm30n_to_wgs84().transform(lon_f, lat_f)
         lat_f, lon_f = float(lat_wgs), float(lon_wgs)
@@ -97,14 +101,66 @@ def _normalize_province(raw: Any, lat: float, lon: float) -> str:
     return _infer_province(lat, lon)
 
 
-def _fetch_cameras_catalog_from_api(max_pages: int = 25) -> pd.DataFrame:
+def _resolve_camera_image_url(raw: dict[str, Any]) -> str | None:
+    """Resolve current working image URLs across Open Data Euskadi camera providers."""
+    source_id = str(raw.get("sourceId") or "").strip()
+    raw_url = str(raw.get("urlImage") or "").strip()
+    cam_id = str(raw.get("cameraId") or "").strip()
+
+    # Municipal bilbao.eus URLs currently return 404 for static JPG snapshots
+    if source_id == "5":
+        return None
+
+    # Trafikoa Basque Government cameras moved from www.trafikoa.* to apps.trafikoa.euskadi.eus
+    if source_id in {"1", "7"}:
+        if "/camaras/" in raw_url:
+            fname = raw_url.split("/camaras/")[-1].strip()
+            if fname:
+                return f"https://apps.trafikoa.euskadi.eus/static/files/tr/camaras/{fname}"
+        if cam_id:
+            return f"https://apps.trafikoa.euskadi.eus/static/files/tr/camaras/{cam_id}.jpg"
+        return None
+
+    # Bizkaimove: preserve direct URL or synthesize from cameraId when missing
+    if source_id == "2":
+        if raw_url.startswith("http"):
+            return raw_url
+        if cam_id:
+            return f"https://www.bizkaimove.eus/camaras/cam{cam_id}.jpg"
+        return None
+
+    if raw_url.startswith("http"):
+        return raw_url
+    return None
+
+
+def _probe_camera_url(url: str, timeout: int = 5) -> bool:
+    headers = {"User-Agent": "Mozilla/5.0"}
+    try:
+        resp = requests.head(url, timeout=timeout, headers=headers, allow_redirects=True)
+        if resp.status_code == 405:
+            resp = requests.get(
+                url, timeout=timeout, headers=headers, stream=True, allow_redirects=True
+            )
+            resp.close()
+        if not resp.ok:
+            return False
+        ctype = str(resp.headers.get("Content-Type") or "").lower()
+        if "text/html" in ctype:
+            return False
+        return "image" in ctype or ctype == ""
+    except Exception:
+        return False
+
+
+def _fetch_cameras_catalog_from_api(max_pages: int = 30) -> tuple[pd.DataFrame, pd.DataFrame]:
     rows: list[dict[str, Any]] = []
     headers = {"Accept": "application/json", "User-Agent": "EuskadiTrafficVision/1.0"}
 
     for page in range(1, max_pages + 1):
         resp = requests.get(
             f"{EUSKADI_TRAFFIC_API_URL}/cameras",
-            params={"_page": page, "page": page},
+            params={"_page": page},
             headers=headers,
             timeout=15,
         )
@@ -115,8 +171,8 @@ def _fetch_cameras_catalog_from_api(max_pages: int = 25) -> pd.DataFrame:
             break
 
         for raw in items:
-            url_image = str(raw.get("urlImage") or "").strip()
-            if not url_image.startswith("http"):
+            url_image = _resolve_camera_image_url(raw)
+            if not url_image:
                 continue
             lat, lon = _reproject_coords(raw.get("latitude"), raw.get("longitude"))
             if lat is None or lon is None:
@@ -145,28 +201,46 @@ def _fetch_cameras_catalog_from_api(max_pages: int = 25) -> pd.DataFrame:
             break
 
     if not rows:
-        return pd.DataFrame()
-    return pd.DataFrame(rows).drop_duplicates(subset=["camera_id"]).reset_index(drop=True)
+        return pd.DataFrame(), pd.DataFrame()
+
+    all_df = pd.DataFrame(rows).drop_duplicates(subset=["camera_id"]).reset_index(drop=True)
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        live_mask = list(pool.map(_probe_camera_url, all_df["url_image"].tolist()))
+
+    active_df = all_df[live_mask].reset_index(drop=True)
+    logger.info(
+        "Camera catalog refreshed: %s candidates, %s verified active across %s",
+        len(all_df),
+        len(active_df),
+        active_df["province"].value_counts().to_dict() if not active_df.empty else {},
+    )
+    return all_df, active_df
 
 
-def get_cameras_catalog(force_refresh: bool = False) -> pd.DataFrame:
+def get_active_cameras(force_refresh: bool = False) -> tuple[pd.DataFrame, pd.DataFrame]:
     now = time.monotonic()
     with _CATALOG_LOCK:
-        cached_df = _CATALOG_CACHE["df"]
-        if not force_refresh and not cached_df.empty and now < float(_CATALOG_CACHE["expires_at"]):
-            return cached_df
+        cached_active = _CATALOG_CACHE["active_df"]
+        cached_all = _CATALOG_CACHE["all_df"]
+        if (
+            not force_refresh
+            and not cached_active.empty
+            and now < float(_CATALOG_CACHE["expires_at"])
+        ):
+            return cached_all, cached_active
 
     try:
-        fresh_df = _fetch_cameras_catalog_from_api()
+        fresh_all, fresh_active = _fetch_cameras_catalog_from_api()
     except Exception as exc:
         logger.warning("Failed to refresh cameras catalog from Euskadi API: %s", exc)
-        return _CATALOG_CACHE["df"]
+        return _CATALOG_CACHE["all_df"], _CATALOG_CACHE["active_df"]
 
     with _CATALOG_LOCK:
-        if not fresh_df.empty:
-            _CATALOG_CACHE["df"] = fresh_df
+        if not fresh_all.empty:
+            _CATALOG_CACHE["all_df"] = fresh_all
+            _CATALOG_CACHE["active_df"] = fresh_active if not fresh_active.empty else fresh_all
             _CATALOG_CACHE["expires_at"] = time.monotonic() + CATALOG_TTL_SECONDS
-        return _CATALOG_CACHE["df"]
+        return _CATALOG_CACHE["all_df"], _CATALOG_CACHE["active_df"]
 
 
 def _fetch_camera_image(url: str, timeout: int = 8) -> bytes | None:
@@ -174,7 +248,7 @@ def _fetch_camera_image(url: str, timeout: int = 8) -> bytes | None:
         resp = requests.get(
             url,
             timeout=timeout,
-            headers={"User-Agent": "EuskadiTrafficVision/1.0"},
+            headers={"User-Agent": "Mozilla/5.0"},
         )
         if not resp.ok or len(resp.content) <= 1500:
             return None
@@ -198,15 +272,101 @@ def _visual_traffic_label(yolo_res: dict[str, Any]) -> str:
     return f"Denso / posible retencion ({veh} vehiculos)"
 
 
+def _analyze_camera_record(
+    cam: dict[str, Any],
+    image_bytes: bytes,
+    distance_km: float,
+    candidates_checked: int,
+    include_images: bool,
+    t0: float,
+) -> dict[str, Any]:
+    yolo_res = detect_vehicles(image_bytes, use_road_roi=True)
+    cv_feats = extract_camera_cv_features(image_bytes, use_yolo=False)
+    labels = describe_camera_features(cv_feats)
+    labels["trafico"] = _visual_traffic_label(yolo_res)
+
+    original_b64: str | None = None
+    annotated_b64: str | None = None
+    if include_images:
+        original_b64 = base64.b64encode(image_bytes).decode("ascii")
+        detections = yolo_res.get("detections") or []
+        annotated_bytes = render_yolo_detections(image_bytes, detections)
+        annotated_b64 = base64.b64encode(annotated_bytes).decode("ascii")
+
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "found": True,
+        "camera_id": cam["camera_id"],
+        "camera_name": cam["camera_name"],
+        "road": cam["road"],
+        "province": cam["province"],
+        "latitude": float(cam["latitude"]),
+        "longitude": float(cam["longitude"]),
+        "distance_km": round(float(distance_km), 2),
+        "url_image": cam["url_image"],
+        "candidates_checked": candidates_checked,
+        "yolo": yolo_res,
+        "cv_features": cv_feats,
+        "labels": labels,
+        "original_image_b64": original_b64,
+        "annotated_image_b64": annotated_b64,
+        "latency_ms": latency_ms,
+    }
+
+
 @app.get("/health")
 def health() -> dict[str, Any]:
-    catalog = get_cameras_catalog()
+    all_df, active_df = get_active_cameras()
     return {
         "status": "ok",
         "service": "vision-api",
         "yolo_model_exists": Path(YOLO_MODEL_PATH).exists(),
-        "cameras_cached": int(len(catalog)),
+        "cameras_cached": int(len(all_df)),
+        "active_cameras": int(len(active_df)),
     }
+
+
+@app.get("/cameras/active")
+def list_active_cameras() -> dict[str, Any]:
+    _, active_df = get_active_cameras()
+    if active_df.empty:
+        return {"count": 0, "by_province": {}, "cameras": []}
+    by_prov = {str(k): int(v) for k, v in active_df["province"].value_counts().to_dict().items()}
+    return {
+        "count": int(len(active_df)),
+        "by_province": by_prov,
+        "cameras": active_df.to_dict(orient="records"),
+    }
+
+
+@app.get("/cameras/{camera_id}/analyze")
+def analyze_camera_by_id(
+    camera_id: str,
+    include_images: bool = Query(True, description="Include base64 camera images"),
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    _, active_df = get_active_cameras()
+    match = active_df[active_df["camera_id"] == camera_id]
+    if match.empty:
+        raise HTTPException(status_code=404, detail=f"Camara {camera_id} no encontrada.")
+
+    cam = match.iloc[0].to_dict()
+    image_bytes = _fetch_camera_image(str(cam["url_image"]))
+    if image_bytes is None:
+        return {
+            "found": False,
+            "camera_id": camera_id,
+            "reason": f"La camara {camera_id} no devolvio una imagen valida en este instante.",
+        }
+
+    return _analyze_camera_record(
+        cam=cam,
+        image_bytes=image_bytes,
+        distance_km=0.0,
+        candidates_checked=1,
+        include_images=include_images,
+        t0=t0,
+    )
 
 
 @app.get("/nearest-analyze")
@@ -217,8 +377,8 @@ def nearest_analyze(
     include_images: bool = Query(True, description="Include base64 camera images"),
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    catalog = get_cameras_catalog()
-    if catalog.empty:
+    _, active_df = get_active_cameras()
+    if active_df.empty:
         return {
             "found": False,
             "distance_km": None,
@@ -229,11 +389,11 @@ def nearest_analyze(
     candidates = find_nearest_cameras(
         lat=lat,
         lon=lon,
-        cameras_df=catalog,
+        cameras_df=active_df,
         max_km=max_km,
         require_image=True,
-        max_candidates=8,
-        prioritize_live_sources=True,
+        max_candidates=6,
+        prioritize_live_sources=False,
     )
     if not candidates:
         return {
@@ -263,33 +423,11 @@ def nearest_analyze(
             "reason": f"Sin camara publica con imagen activa en un radio de {max_km:.1f} km.",
         }
 
-    yolo_res = detect_vehicles(image_bytes)
-    cv_feats = extract_camera_cv_features(image_bytes, use_yolo=False)
-    labels = describe_camera_features(cv_feats)
-    labels["trafico"] = _visual_traffic_label(yolo_res)
-
-    original_b64: str | None = None
-    annotated_b64: str | None = None
-    if include_images:
-        original_b64 = base64.b64encode(image_bytes).decode("ascii")
-        detections = yolo_res.get("detections") or []
-        annotated_bytes = render_yolo_detections(image_bytes, detections)
-        annotated_b64 = base64.b64encode(annotated_bytes).decode("ascii")
-
-    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-    return {
-        "found": True,
-        "camera_id": selected_cam["camera_id"],
-        "camera_name": selected_cam["camera_name"],
-        "road": selected_cam["road"],
-        "province": selected_cam["province"],
-        "distance_km": round(float(selected_cam["distance_km"]), 2),
-        "url_image": selected_cam["url_image"],
-        "candidates_checked": checked,
-        "yolo": yolo_res,
-        "cv_features": cv_feats,
-        "labels": labels,
-        "original_image_b64": original_b64,
-        "annotated_image_b64": annotated_b64,
-        "latency_ms": latency_ms,
-    }
+    return _analyze_camera_record(
+        cam=selected_cam,
+        image_bytes=image_bytes,
+        distance_km=float(selected_cam["distance_km"]),
+        candidates_checked=checked,
+        include_images=include_images,
+        t0=t0,
+    )
