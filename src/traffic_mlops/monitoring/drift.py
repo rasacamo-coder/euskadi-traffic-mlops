@@ -20,7 +20,6 @@ from sqlalchemy import create_engine, text
 
 from traffic_mlops.config import Settings, get_settings
 from traffic_mlops.features.preprocessing import ALL_MODEL_FEATURES, extract_features
-from traffic_mlops.ingestion.enrichment_loader import EnrichmentLoader
 from traffic_mlops.ingestion.loader import TrafficDataLoader
 
 logger = logging.getLogger(__name__)
@@ -42,8 +41,6 @@ MONITORED_COLUMNS = [
     "temp_c",
     "precip_mm",
     "wind_gust_kmh",
-    "flow_vehicles_15m",
-    "cam_fog_visibility_score",
 ]
 
 
@@ -235,14 +232,9 @@ def run_drift_monitoring(
 ) -> dict[str, Any]:
     """Compare reference historical traffic features vs recent window and store results."""
     settings = settings or get_settings()
-    try:
-        df = EnrichmentLoader(settings=settings).load_enriched_labeled_dataframe(
-            lookback_days=reference_days + current_days
-        )
-    except Exception:
-        df = TrafficDataLoader(settings=settings).load_labeled_dataframe(
-            lookback_days=reference_days + current_days
-        )
+    df = TrafficDataLoader(settings=settings).load_enriched_labeled_dataframe(
+        lookback_days=reference_days + current_days
+    )
 
     if len(df) < 40:
         raise ValueError(

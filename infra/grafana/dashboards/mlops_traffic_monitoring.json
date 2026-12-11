@@ -284,57 +284,6 @@
       ],
       "title": "Latencia de Inferencia FastAPI en Tiempo Real",
       "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "postgres",
-        "uid": "postgres_traffic_dw"
-      },
-      "fieldConfig": {
-        "defaults": {},
-        "overrides": []
-      },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
-      "id": 9,
-      "targets": [
-        {
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT f.meter_id, COALESCE(NULLIF(m.description, ''), m.province, f.meter_id) AS ubicacion, COUNT(*) AS lecturas, ROUND(AVG(f.speed_avg)::numeric, 1) AS vel_media_kmh, ROUND(PERCENTILE_CONT(0.90) WITHIN GROUP (ORDER BY f.speed_avg)::numeric, 1) AS flujo_libre_p90_kmh, ROUND(AVG(f.total_vehicles)::numeric, 0) AS veh_15m_medio FROM dw.traffic_flows f LEFT JOIN dw.traffic_meters m ON f.meter_id = m.meter_id WHERE f.speed_avg > 0 GROUP BY f.meter_id, ubicacion ORDER BY lecturas DESC, f.meter_id ASC LIMIT 25;",
-          "refId": "A"
-        }
-      ],
-      "title": "Sensores de Tráfico v2 — Velocidad Media y Flujo Libre (km/h)",
-      "type": "table"
-    },
-    {
-      "datasource": {
-        "type": "postgres",
-        "uid": "postgres_traffic_dw"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "custom": {
-            "drawStyle": "bars",
-            "fillOpacity": 35,
-            "lineWidth": 1
-          },
-          "min": 0
-        },
-        "overrides": []
-      },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
-      "id": 10,
-      "targets": [
-        {
-          "format": "time_series",
-          "rawQuery": true,
-          "rawSql": "SELECT date_trunc('minute', captured_at) AS time, AVG(COALESCE(cam_vehicle_count, ROUND(cam_road_clutter_score * 15.0))) AS \"Vehículos medios (YOLO)\", AVG(cam_fog_visibility_score) * 10.0 AS \"Visibilidad x10\" FROM dw.camera_cv_features GROUP BY 1 ORDER BY 1 ASC;",
-          "refId": "A"
-        }
-      ],
-      "title": "Cámaras CCTV — Vehículos Detectados (YOLOv8n) y Visibilidad",
-      "type": "timeseries"
     }
   ],
   "refresh": "30s",

@@ -95,7 +95,18 @@ def ingest_traffic_euskadi_dag() -> None:
             "total_upserted": total_upserted,
         }
 
-    @task
+    @task(multiple_outputs=False)
+    def ingest_weather(summary: dict[str, Any], **context: Any) -> dict[str, Any]:
+        from traffic_mlops.ingestion.loader import TrafficDataLoader
+
+        backfill_days = int(context["params"].get("backfill_days", 1))
+        ds = context.get("ds")
+        end_dt = date.fromisoformat(ds) if ds else date.today()
+        start_dt = end_dt - timedelta(days=max(backfill_days - 1, 0))
+        weather_rows = TrafficDataLoader().ingest_weather_range(start_dt, end_dt)
+        return {**summary, "weather_rows_upserted": weather_rows}
+
+    @task(multiple_outputs=False)
     def validate_warehouse_data(summary: dict[str, Any]) -> dict[str, Any]:
         from traffic_mlops.ingestion.loader import TrafficDataLoader
 
@@ -111,7 +122,8 @@ def ingest_traffic_euskadi_dag() -> None:
         return result
 
     ingestion_summary = ingest_to_lake_and_warehouse()
-    validate_warehouse_data(ingestion_summary)
+    weather_summary = ingest_weather(ingestion_summary)
+    validate_warehouse_data(weather_summary)
 
 
 ingest_traffic_euskadi_dag()

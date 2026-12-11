@@ -1,8 +1,7 @@
-"""FastAPI, Open Data Euskadi, PostgreSQL, and MinIO client helpers for Streamlit."""
+"""Minimal client helpers for FastAPI, Open Data Euskadi, PostgreSQL, and MinIO."""
 
 from __future__ import annotations
 
-import base64
 from typing import Any
 
 import boto3
@@ -28,15 +27,14 @@ def call_api(
     path: str,
     method: str = "GET",
     payload: Any = None,
-    params: dict[str, Any] | None = None,
     timeout: int = 20,
 ) -> tuple[bool, Any]:
     url = f"{API_URL}{path}"
     try:
         if method == "POST":
-            resp = requests.post(url, json=payload, params=params, timeout=timeout)
+            resp = requests.post(url, json=payload, timeout=timeout)
         else:
-            resp = requests.get(url, params=params, timeout=timeout)
+            resp = requests.get(url, timeout=timeout)
         if resp.ok:
             return True, resp.json()
         return False, resp.json().get("detail", resp.text)
@@ -61,39 +59,6 @@ def get_s3_client():
 
 
 @st.cache_data(ttl=120, show_spinner=False)
-def get_live_cameras(only_active: bool = True) -> list[dict[str, Any]]:
-    ok, data = call_api(
-        "/cameras/live",
-        params={"only_active": str(only_active).lower()},
-        timeout=15,
-    )
-    return data if ok and isinstance(data, list) else []
-
-
-@st.cache_data(ttl=180, show_spinner=False)
-def get_active_meters() -> list[dict[str, Any]]:
-    ok, data = call_api("/meters/active", timeout=10)
-    return data if ok and isinstance(data, list) else []
-
-
-@st.cache_data(ttl=45, show_spinner=False)
-def analyze_camera(camera_id: str) -> tuple[bool, Any]:
-    return call_api(
-        f"/cameras/{camera_id}/analyze",
-        params={"include_images": "true"},
-        timeout=15,
-    )
-
-
-def decode_b64_image(b64_str: str | None) -> bytes | None:
-    if not b64_str:
-        return None
-    try:
-        return base64.b64decode(b64_str)
-    except Exception:
-        return None
-
-
 def fetch_and_score_live_incidences(max_pages: int = 4) -> tuple[pd.DataFrame, str | None]:
     """Fetch current Open Data Euskadi incidences and score them via FastAPI batch."""
     try:
@@ -106,13 +71,12 @@ def fetch_and_score_live_incidences(max_pages: int = 4) -> tuple[pd.DataFrame, s
 
     batch_payload: list[dict[str, Any]] = []
     display_rows: list[dict[str, Any]] = []
-    for idx, item in enumerate(raw_items):
+    for item in raw_items:
         lat, lon = clean_coordinates(item.get("latitude"), item.get("longitude"))
         prov = normalize_province(item.get("province"))
         road_val = normalize_road(item.get("road"))
         raw_level = item.get("incidenceLevel")
         official_sev = normalize_severity_level(raw_level)
-        inc_id = str(item.get("incidenceId") or f"live_{idx}")
         batch_payload.append(
             {
                 "incidence_type": str(item.get("incidenceType") or "Otras incidencias"),
@@ -131,15 +95,14 @@ def fetch_and_score_live_incidences(max_pages: int = 4) -> tuple[pd.DataFrame, s
         )
         display_rows.append(
             {
-                "incidence_id": inc_id,
-                "fecha": str(item.get("startDate") or "")[:16],
-                "provincia": prov,
-                "carretera": road_val,
-                "municipio": item.get("cityTown") or "-",
-                "tipo": str(item.get("incidenceType") or "Otras"),
-                "causa": str(item.get("cause") or "-"),
-                "nivel_oficial": str(raw_level or "Sin etiqueta"),
-                "severidad_oficial": official_sev,
+                "Fecha": str(item.get("startDate") or "")[:16],
+                "Provincia": prov,
+                "Carretera": road_val,
+                "Municipio": item.get("cityTown") or "-",
+                "Tipo": str(item.get("incidenceType") or "Otras"),
+                "Causa": str(item.get("cause") or "-"),
+                "Nivel oficial": str(raw_level or "Sin etiqueta"),
+                "Oficial": official_sev,
                 "lat": None if pd.isna(lat) else float(lat),
                 "lon": None if pd.isna(lon) else float(lon),
             }
@@ -156,41 +119,59 @@ def fetch_and_score_live_incidences(max_pages: int = 4) -> tuple[pd.DataFrame, s
 
     preds = batch_resp.get("predictions", [])
     for row, pred in zip(display_rows, preds, strict=False):
-        row["severidad_predicha"] = pred.get("predicted_severity")
-        row["confianza"] = round(float(pred.get("confidence", 0.0)) * 100, 1)
-        row["congestion_context"] = pred.get("congestion_context")
-        if row["severidad_oficial"] is not None:
-            row["coincide"] = (
-                "✅" if row["severidad_oficial"] == row["severidad_predicha"] else "❌"
-            )
+        row["Prediccion"] = pred.get("predicted_severity")
+        row["Confianza (%)"] = round(float(pred.get("confidence", 0.0)) * 100, 1)
+        if row["Oficial"] is None:
+            row["Estado"] = "Sin etiqueta"
+        elif row["Oficial"] == row["Prediccion"]:
+            row["Estado"] = "Coincide"
         else:
-            row["coincide"] = "—"
+            row["Estado"] = "Difiere"
 
     return pd.DataFrame(display_rows), None
 
 
-def load_camera_history(camera_id: str) -> pd.DataFrame:
-    """Query recent Airflow camera CV history from PostgreSQL."""
-    try:
-        with get_db_engine().connect() as conn:
-            res = conn.execute(
-                text(
-                    """
-                    SELECT captured_at, cam_brightness_mean, cam_fog_visibility_score,
-                           COALESCE(cam_vehicle_count, ROUND(cam_road_clutter_score * 15))
-                               AS vehicle_count
-                    FROM dw.camera_cv_features
-                    WHERE camera_id = :cid
-                    ORDER BY captured_at DESC
-                    LIMIT 48
-                    """
-                ),
-                {"cid": str(camera_id)},
+def load_monitoring_snapshot() -> dict[str, Any]:
+    """Load warehouse counts, prediction latency stats, and drift runs from PostgreSQL."""
+    with get_db_engine().connect() as conn:
+        counts_res = conn.execute(
+            text(
+                """
+                SELECT 'dw.traffic_incidences' AS tabla, COUNT(*) AS filas
+                FROM dw.traffic_incidences
+                UNION ALL SELECT 'dw.weather_observations', COUNT(*) FROM dw.weather_observations
+                UNION ALL SELECT 'monitoring.prediction_logs', COUNT(*)
+                FROM monitoring.prediction_logs
+                UNION ALL SELECT 'monitoring.drift_metrics', COUNT(*) FROM monitoring.drift_metrics
+                """
             )
-            rows = res.mappings().all()
-        return pd.DataFrame([dict(r) for r in rows])
-    except Exception:
-        return pd.DataFrame()
+        )
+        counts_df = pd.DataFrame([dict(r) for r in counts_res.mappings().all()])
+
+        avg_lat = float(
+            conn.execute(
+                text("SELECT COALESCE(AVG(latency_ms), 0) FROM monitoring.prediction_logs")
+            ).scalar()
+            or 0.0
+        )
+
+        drift_res = conn.execute(
+            text(
+                """
+                SELECT TO_CHAR(run_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') AS fecha_utc,
+                       reference_window || ' / ' || current_window AS comparativa,
+                       dataset_drift AS drift,
+                       ROUND((drift_share * 100)::numeric, 1) AS drift_pct,
+                       n_drifted_columns || '/' || n_total_columns AS columnas
+                FROM monitoring.drift_metrics
+                ORDER BY run_at DESC
+                LIMIT 8
+                """
+            )
+        )
+        drift_df = pd.DataFrame([dict(r) for r in drift_res.mappings().all()])
+
+    return {"counts": counts_df, "avg_latency_ms": avg_lat, "drift": drift_df}
 
 
 def list_evidently_reports() -> list[str]:

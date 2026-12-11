@@ -23,7 +23,6 @@ x-airflow-common: &airflow-common
     MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
     MLFLOW_S3_ENDPOINT_URL: ${MINIO_ENDPOINT:-http://minio:9000}
     API_BASE_URL: ${API_BASE_URL:-http://api:8000}
-    MINIO_BUCKET_CAMERAS: ${MINIO_BUCKET_CAMERAS:-camera-snapshots}
     EUSKADI_TRAFFIC_API_URL: ${EUSKADI_TRAFFIC_API_URL:-https://api.euskadi.eus/traffic/v1.0}
     PYTHONPATH: /opt/airflow/project/src
   volumes:
@@ -95,7 +94,6 @@ services:
       MINIO_BUCKET_RAW: ${MINIO_BUCKET_RAW:-raw-traffic}
       MINIO_BUCKET_MLFLOW: ${MINIO_BUCKET_MLFLOW:-mlflow-artifacts}
       MINIO_BUCKET_EVIDENTLY: ${MINIO_BUCKET_EVIDENTLY:-evidently-reports}
-      MINIO_BUCKET_CAMERAS: ${MINIO_BUCKET_CAMERAS:-camera-snapshots}
     entrypoint:
       - python
       - -c
@@ -125,7 +123,6 @@ services:
             "MINIO_BUCKET_RAW",
             "MINIO_BUCKET_MLFLOW",
             "MINIO_BUCKET_EVIDENTLY",
-            "MINIO_BUCKET_CAMERAS",
         ):
             bucket = os.environ[env_key]
             try:
@@ -248,9 +245,7 @@ services:
       MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
       MLFLOW_S3_ENDPOINT_URL: ${MINIO_ENDPOINT:-http://minio:9000}
       MLFLOW_MODEL_NAME: ${MLFLOW_MODEL_NAME:-euskadi-traffic-severity}
-      MLFLOW_CONGESTION_MODEL_NAME: ${MLFLOW_CONGESTION_MODEL_NAME:-euskadi-traffic-congestion}
       MLFLOW_MODEL_ALIAS: ${MLFLOW_MODEL_ALIAS:-champion}
-      MINIO_BUCKET_CAMERAS: ${MINIO_BUCKET_CAMERAS:-camera-snapshots}
     ports:
       - "${API_PORT:-8000}:8000"
     healthcheck:
@@ -282,7 +277,6 @@ services:
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-minioadmin}
       AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
       MINIO_BUCKET_EVIDENTLY: ${MINIO_BUCKET_EVIDENTLY:-evidently-reports}
-      MINIO_BUCKET_CAMERAS: ${MINIO_BUCKET_CAMERAS:-camera-snapshots}
       EUSKADI_TRAFFIC_API_URL: ${EUSKADI_TRAFFIC_API_URL:-https://api.euskadi.eus/traffic/v1.0}
       PYTHONPATH: /app/src
     ports:
@@ -304,6 +298,10 @@ services:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
       GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SECURITY_ALLOW_EMBEDDING: "true"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
+      GF_USERS_DEFAULT_THEME: "light"
       POSTGRES_USER: ${POSTGRES_USER:-mlops}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mlops_password}
     ports:

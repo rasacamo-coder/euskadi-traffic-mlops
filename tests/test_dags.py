@@ -11,8 +11,6 @@ EXPECTED_DAGS = {
     "dag_01_ingest_traffic.py": "01_ingest_traffic_euskadi",
     "dag_02_train_model.py": "02_train_and_register_model",
     "dag_03_monitor_drift.py": "03_monitor_data_drift",
-    "dag_04_ingest_enrichment.py": "04_ingest_multimodal_enrichment",
-    "dag_05_train_congestion.py": "05_train_congestion_model",
 }
 
 

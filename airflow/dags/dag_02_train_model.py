@@ -47,7 +47,6 @@ logger = logging.getLogger(__name__)
 def train_and_register_model_dag() -> None:
     @task(multiple_outputs=False)
     def train_and_evaluate(**context: Any) -> dict[str, Any]:
-        from traffic_mlops.ingestion.enrichment_loader import EnrichmentLoader
         from traffic_mlops.ingestion.loader import TrafficDataLoader
         from traffic_mlops.training.train import train_and_register
 
@@ -55,11 +54,7 @@ def train_and_register_model_dag() -> None:
         lookback_days = int(params.get("lookback_days", 45))
         min_improvement = float(params.get("min_improvement", 0.0))
 
-        try:
-            df = EnrichmentLoader().load_enriched_labeled_dataframe(lookback_days=lookback_days)
-        except Exception as exc:
-            logger.warning("EnrichmentLoader failed (%s); falling back to base DW.", exc)
-            df = TrafficDataLoader().load_labeled_dataframe(lookback_days=lookback_days)
+        df = TrafficDataLoader().load_enriched_labeled_dataframe(lookback_days=lookback_days)
         logger.info("Loaded %s labeled rows from PostgreSQL for training.", len(df))
 
         outcome = train_and_register(

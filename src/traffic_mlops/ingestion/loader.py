@@ -16,10 +16,27 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
 from traffic_mlops.config import Settings, get_settings
-from traffic_mlops.features.preprocessing import normalize_raw_record
+from traffic_mlops.features.preprocessing import normalize_province, normalize_raw_record
 from traffic_mlops.ingestion.api_client import EuskadiTrafficClient
+from traffic_mlops.ingestion.weather_client import PROVINCE_CENTROIDS, OpenMeteoClient
 
 logger = logging.getLogger(__name__)
+
+WEATHER_DDL = """
+CREATE TABLE IF NOT EXISTS dw.weather_observations (
+    province        TEXT NOT NULL,
+    obs_date        DATE NOT NULL,
+    hour            INTEGER NOT NULL,
+    temp_c          DOUBLE PRECISION,
+    precip_mm       DOUBLE PRECISION,
+    precip_3h_mm    DOUBLE PRECISION,
+    wind_gust_kmh   DOUBLE PRECISION,
+    weather_code    INTEGER,
+    source          TEXT DEFAULT 'open_meteo',
+    ingested_at     TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (province, obs_date, hour)
+);
+"""
 
 
 class TrafficDataLoader:
@@ -249,3 +266,119 @@ class TrafficDataLoader:
             if not rows:
                 return pd.DataFrame(columns=list(result.keys()))
             return pd.DataFrame([dict(r) for r in rows])
+
+    def ensure_weather_table(self) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(text(WEATHER_DDL))
+
+    def ingest_weather_range(self, start_date: date, end_date: date) -> int:
+        """Fetch and upsert Open-Meteo hourly weather for the 3 Basque provinces."""
+        self.ensure_weather_table()
+        client = OpenMeteoClient(self.settings)
+        rows: list[dict[str, Any]] = []
+        for prov in PROVINCE_CENTROIDS:
+            rows.extend(client.fetch_province_weather(prov, start_date, end_date))
+        if not rows:
+            return 0
+
+        sql = text(
+            """
+            INSERT INTO dw.weather_observations (
+                province, obs_date, hour, temp_c, precip_mm, precip_3h_mm,
+                wind_gust_kmh, weather_code, source, ingested_at
+            ) VALUES (
+                :province, :obs_date, :hour, :temp_c, :precip_mm, :precip_3h_mm,
+                :wind_gust_kmh, :weather_code, :source, NOW()
+            )
+            ON CONFLICT (province, obs_date, hour) DO UPDATE SET
+                temp_c        = EXCLUDED.temp_c,
+                precip_mm     = EXCLUDED.precip_mm,
+                precip_3h_mm  = EXCLUDED.precip_3h_mm,
+                wind_gust_kmh = EXCLUDED.wind_gust_kmh,
+                weather_code  = EXCLUDED.weather_code,
+                ingested_at   = NOW()
+            """
+        )
+        with self.engine.begin() as conn:
+            conn.execute(sql, rows)
+        logger.info("Upserted %s hourly weather rows into dw.weather_observations", len(rows))
+        return len(rows)
+
+    def load_enriched_labeled_dataframe(
+        self,
+        lookback_days: int | None = 45,
+        exclude_routine_passes: bool = True,
+    ) -> pd.DataFrame:
+        """Load labeled incidences enriched with hourly provincial weather."""
+        inc_df = self.load_labeled_dataframe(
+            lookback_days=lookback_days,
+            exclude_routine_passes=exclude_routine_passes,
+        )
+        if inc_df.empty:
+            return inc_df
+
+        self.ensure_weather_table()
+        weather_filter = (
+            "WHERE obs_date >= CURRENT_DATE - :lookback_days" if lookback_days is not None else ""
+        )
+        params = {"lookback_days": int(lookback_days)} if lookback_days is not None else {}
+        with self.engine.connect() as conn:
+            res = conn.execute(
+                text(
+                    f"SELECT province, obs_date, hour, temp_c, precip_mm, "
+                    f"precip_3h_mm, wind_gust_kmh FROM dw.weather_observations {weather_filter}"
+                ),
+                params,
+            )
+            w_rows = res.mappings().all()
+
+        if not w_rows:
+            return inc_df
+
+        weather_df = pd.DataFrame([dict(r) for r in w_rows])
+        weather_df["province"] = weather_df["province"].map(normalize_province)
+        weather_df["obs_date"] = pd.to_datetime(weather_df["obs_date"]).dt.date
+        weather_df["hour"] = weather_df["hour"].astype(int)
+
+        out = inc_df.copy()
+        out["province"] = out["province"].map(normalize_province)
+        out["_obs_date"] = pd.to_datetime(out["raw_date"], errors="coerce").dt.date
+        if "start_date" in out.columns and out["start_date"].notna().any():
+            ts = pd.to_datetime(out["start_date"], errors="coerce", utc=True)
+            out["_hour"] = ts.dt.hour.fillna(12).astype(int)
+        else:
+            out["_hour"] = 12
+
+        out = out.merge(
+            weather_df,
+            how="left",
+            left_on=["province", "_obs_date", "_hour"],
+            right_on=["province", "obs_date", "hour"],
+        )
+        return out.drop(columns=["_obs_date", "_hour", "obs_date", "hour"], errors="ignore")
+
+    def lookup_online_weather(self, province: str, hour: int) -> dict[str, float]:
+        """Fast (<5 ms) provincial hourly weather lookup for online FastAPI inference."""
+        norm_prov = normalize_province(province)
+        yesterday = date.today() - timedelta(days=1)
+        with self.engine.connect() as conn:
+            res = conn.execute(
+                text(
+                    """
+                    SELECT temp_c, precip_mm, precip_3h_mm, wind_gust_kmh
+                    FROM dw.weather_observations
+                    WHERE province = :province AND obs_date >= :min_date AND hour = :hour
+                    ORDER BY obs_date DESC
+                    LIMIT 1
+                    """
+                ),
+                {"province": norm_prov, "min_date": yesterday, "hour": int(hour)},
+            )
+            row = res.mappings().first()
+        if not row:
+            return {}
+        return {
+            k: float(row[k])
+            for k in ("temp_c", "precip_mm", "precip_3h_mm", "wind_gust_kmh")
+            if row[k] is not None
+        }

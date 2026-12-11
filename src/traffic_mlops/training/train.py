@@ -26,11 +26,10 @@ from sklearn.pipeline import Pipeline
 
 from traffic_mlops.config import Settings, get_settings
 from traffic_mlops.features.preprocessing import (
-    V2_ENRICHMENT_FEATURES,
+    WEATHER_FEATURES,
     build_preprocessor,
     extract_features,
 )
-from traffic_mlops.ingestion.enrichment_loader import EnrichmentLoader
 from traffic_mlops.ingestion.loader import TrafficDataLoader
 from traffic_mlops.serving.model_loader import align_features_for_model
 from traffic_mlops.training.evaluate import (
@@ -285,14 +284,10 @@ def train_and_register(
     X = extract_features(labeled)
     y = labeled["severity_label"].astype(str)
 
-    has_v2 = bool(X[V2_ENRICHMENT_FEATURES].notna().any().any())
-    feature_set_version = "v2_multimodal" if has_v2 else "v1_base"
+    has_weather = bool(X[WEATHER_FEATURES].notna().any().any())
+    feature_set_version = "v2_weather" if has_weather else "v1_base"
     coverage_metrics = {
         "weather_coverage_pct": round(float(X["temp_c"].notna().mean() * 100.0), 2),
-        "flow_coverage_pct": round(float(X["flow_vehicles_15m"].notna().mean() * 100.0), 2),
-        "camera_cv_coverage_pct": round(
-            float(X["cam_fog_visibility_score"].notna().mean() * 100.0), 2
-        ),
     }
 
     X_train, X_val, y_train, y_val, train_idx, val_idx, split_strategy = split_train_validation(
@@ -477,11 +472,7 @@ def main() -> None:
     parser.add_argument("--min-improvement", type=float, default=0.0)
     args = parser.parse_args()
 
-    try:
-        df = EnrichmentLoader().load_enriched_labeled_dataframe(lookback_days=args.lookback_days)
-    except Exception as exc:
-        logger.warning("EnrichmentLoader unavailable (%s), falling back to base DW loader.", exc)
-        df = TrafficDataLoader().load_labeled_dataframe(lookback_days=args.lookback_days)
+    df = TrafficDataLoader().load_enriched_labeled_dataframe(lookback_days=args.lookback_days)
     outcome = train_and_register(
         df,
         use_mlflow=not args.no_mlflow,

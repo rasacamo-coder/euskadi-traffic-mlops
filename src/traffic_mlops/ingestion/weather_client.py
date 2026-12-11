@@ -1,14 +1,11 @@
-"""Weather clients: Euskalmet RS256 JWT client and open Open-Meteo historical/live fallback."""
+"""Open-Meteo hourly weather client for Basque Country provinces."""
 
 from __future__ import annotations
 
 import logging
-import time
 from datetime import date, timedelta
-from pathlib import Path
 from typing import Any
 
-import jwt
 import pandas as pd
 import requests
 
@@ -23,76 +20,8 @@ PROVINCE_CENTROIDS: dict[str, tuple[float, float]] = {
 }
 
 
-class EuskalmetJWTClient:
-    """Client handling RS256 JWT generation for Open Data Euskadi's Euskalmet API."""
-
-    def __init__(
-        self,
-        private_key_pem: str | None = None,
-        private_key_path: str | None = None,
-        email: str | None = None,
-        issuer: str | None = None,
-        base_url: str | None = None,
-    ) -> None:
-        settings = get_settings()
-        self.base_url = (base_url or settings.euskalmet_api_url).rstrip("/")
-        self.email = email or settings.euskalmet_email or ""
-        self.issuer = issuer or settings.euskalmet_issuer
-        self._private_key_pem = private_key_pem
-        self._private_key_path = private_key_path or settings.euskalmet_private_key_path
-
-    @property
-    def is_configured(self) -> bool:
-        if self._private_key_pem:
-            return True
-        return bool(self._private_key_path and Path(self._private_key_path).exists())
-
-    def _load_private_key(self) -> str:
-        if self._private_key_pem:
-            return self._private_key_pem
-        if self._private_key_path and Path(self._private_key_path).exists():
-            return Path(self._private_key_path).read_text(encoding="utf-8")
-        raise RuntimeError("Euskalmet private key PEM is not configured.")
-
-    def generate_jwt(self, ttl_seconds: int = 300) -> str:
-        """Create an RS256-signed JWT matching Open Data Euskadi Euskalmet specification."""
-        now = int(time.time())
-        payload: dict[str, Any] = {
-            "aud": "met01.apikey",
-            "iss": self.issuer,
-            "version": "1.0.0",
-            "iat": now,
-            "exp": now + ttl_seconds,
-        }
-        if self.email:
-            payload["email"] = self.email
-
-        token = jwt.encode(
-            payload,
-            self._load_private_key(),
-            algorithm="RS256",
-            headers={"alg": "RS256"},
-        )
-        return str(token)
-
-    def get(self, resource_path: str, timeout: int = 20) -> dict[str, Any]:
-        """Execute an authenticated GET request against Euskalmet REST API."""
-        token = self.generate_jwt()
-        url = f"{self.base_url}/{resource_path.lstrip('/')}"
-        resp = requests.get(
-            url,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
-            timeout=timeout,
-        )
-        resp.raise_for_status()
-        return resp.json()
-
-
 class OpenMeteoClient:
-    """Open, zero-key weather client providing hourly Basque Country weather archive + live."""
+    """Zero-key weather client providing hourly Basque Country weather archive and forecast."""
 
     def __init__(self, settings: Settings | None = None, timeout: int = 30) -> None:
         self.settings = settings or get_settings()
@@ -152,7 +81,6 @@ class OpenMeteoClient:
             )
         if end_date > archive_cutoff:
             recent_start = max(start_date, archive_cutoff + timedelta(days=1))
-            # Forecast endpoint cleanly returns recent past days and current day up to today
             recent_end = min(end_date, today)
             if recent_start <= recent_end:
                 chunks.append(
@@ -197,21 +125,3 @@ class OpenMeteoClient:
                 }
             )
         return rows
-
-    def fetch_all_provinces(
-        self,
-        start_date: date,
-        end_date: date,
-    ) -> list[dict[str, Any]]:
-        """Fetch hourly weather observations for ARABA, BIZKAIA, and GIPUZKOA."""
-        all_rows: list[dict[str, Any]] = []
-        for province in PROVINCE_CENTROIDS:
-            all_rows.extend(self.fetch_province_weather(province, start_date, end_date))
-        logger.info(
-            "Fetched %s hourly weather rows across %s provinces (%s -> %s)",
-            len(all_rows),
-            len(PROVINCE_CENTROIDS),
-            start_date.isoformat(),
-            end_date.isoformat(),
-        )
-        return all_rows
