@@ -69,7 +69,8 @@ flowchart LR
 | **Entrenamiento** | `scikit-learn` | — | Clasificador de severidad (`euskadi-traffic-severity`) sobre 22 variables (`v2_weather`) con Walk-Forward CV |
 | **Model Tracking** | MLflow Tracking & Model Registry | `5000` | Comparativa de experimentos, versionado en MinIO y promoción automática de `@champion` |
 | **Serving** | FastAPI + Uvicorn | `8000` | 5 endpoints limpios (`/health`, `/model-info`, `/reload-model`, `/predict`, `/predict/batch`) con enriquecimiento climático online |
-| **Frontend** | Streamlit + Plotly (3 vistas) | `8501` | Interfaz clara sin ruido visual: `Trafico en vivo` (mapa + Oficial vs Predicho), `Simulador` e integración embebida de Grafana |
+| **Visión bajo demanda** | Microservicio FastAPI + YOLOv8n (`vision-api`) | `8001` | API desacoplada en `future_projects/bizkaia-cctv-yolo/` para consultar e inspeccionar la cámara más cercana al clicar una incidencia |
+| **Frontend** | Streamlit + Plotly (menú lateral, 4 vistas) | `8501` | Menú lateral ordenado: `Inicio`, `Mapa en vivo` (mapa clicable + inspector visual), `Simulador` y `Monitorizacion MLOps` con Grafana embebido |
 | **Monitorización** | Evidently + Grafana | `3000` | Detección estadística de *Data Drift* (K-S, Chi-cuadrado), dashboard aprovisionado y embebido en `Monitorizacion MLOps` |
 | **CI/CD** | GitHub Actions | — | `ci.yml` (`ruff`, `pytest`, `docker compose config`, build) y `cd.yml` (publicación en GHCR + smoke test) |
 
@@ -92,7 +93,7 @@ El pipeline de entrenamiento ([train.py](src/traffic_mlops/training/train.py) y 
 
 Durante la auditoría geoespacial del proyecto se comprobó que los 21 aforadores de tráfico urbano disponibles en la API cubren únicamente Bilbao (< 2 % de las incidencias de carretera dentro de 1 km) y que las cámaras con imagen activa corresponden solo a Bizkaia (18 % dentro de 1 km). Para mantener el núcleo MLOps cohesionado en todo Euskadi, esos dos módulos experimentales se extrajeron de forma independiente:
 
-- [`future_projects/bizkaia-cctv-yolo/`](future_projects/bizkaia-cctv-yolo/README.md): detección de vehículos con `YOLOv8n` ONNX y análisis de visibilidad/brillo en cámaras CCTV de Bizkaimove.
+- [`future_projects/bizkaia-cctv-yolo/`](future_projects/bizkaia-cctv-yolo/README.md): microservicio independiente (`vision-api` en el puerto `8001`) con `YOLOv8n` ONNX para inspección visual bajo demanda de la cámara pública más cercana cuando el usuario selecciona una incidencia en el mapa.
 - [`future_projects/bilbao-urban-speed/`](future_projects/bilbao-urban-speed/README.md): modelo de regresión de velocidad y congestión urbana sobre aforadores de Bilbao.
 - Rama Git histórica completa antes de la refactorización: `archive/experimental-vision-and-speed`.
 
@@ -121,6 +122,7 @@ Durante la auditoría geoespacial del proyecto se comprobó que los 21 aforadore
 | :--- | :--- | :--- |
 | **Streamlit (Frontend)** | http://localhost:8501 | — |
 | **FastAPI (Swagger UI)** | http://localhost:8000/docs | — |
+| **Vision API (YOLOv8n Swagger)** | http://localhost:8001/docs | — |
 | **MLflow UI** | http://localhost:5000 | — |
 | **Apache Airflow UI** | http://localhost:8080 | `admin` / `admin` |
 | **MinIO Console (Data Lake)** | http://localhost:9001 | `minioadmin` / `minioadmin` |
@@ -138,8 +140,8 @@ Durante la auditoría geoespacial del proyecto se comprobó que los 21 aforadore
      ```
 2. **Entrenamiento, Tracking y Registro (`02_train_and_register_model`):**
    - Carga los últimos `lookback_days=45` enriquecidos con clima, compara `logistic_regression`, `random_forest` y `hist_gradient_boosting` con Walk-Forward CV, aplica el *Quality Gate* de 3 reglas, promociona el `@champion` en MLflow y recarga FastAPI vía `/reload-model`.
-3. **Serving e Inferencia (FastAPI + Streamlit):**
-   - Abre Streamlit (`http://localhost:8501`) para consultar **Tráfico en vivo** (mapa único de Euskadi y tabla **Oficial vs Predicho**) o probar escenarios en **Simulador**.
+3. **Serving e Inferencia (FastAPI + Streamlit + Vision API):**
+   - Abre Streamlit (`http://localhost:8501`), navega por el menú lateral izquierdo desde **Inicio** hasta **Mapa en vivo** para consultar incidencias predichas, filtrar avisos nuevos sin nivel oficial y clicar cualquier punto para inspeccionar su cámara cercana con YOLOv8n (`:8001`), o probar escenarios en **Simulador**.
 4. **Monitorización de Drift (`03_monitor_data_drift` + Evidently + Grafana):**
    - Lanza `03_monitor_data_drift` (`{"simulate_drift": false}` o `true` para demos) y visualiza el panel de Grafana y los reportes HTML de Evidently directamente en la pestaña **Monitorizacion MLOps**.
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -12,9 +13,10 @@ import numpy as np
 import requests
 from PIL import Image, ImageDraw
 
-from traffic_mlops.config import Settings, get_settings
-
 logger = logging.getLogger(__name__)
+
+DEFAULT_YOLO_MODEL_URL = "https://huggingface.co/Kalray/yolov8/resolve/main/yolov8n.onnx"
+DEFAULT_YOLO_MODEL_PATH = "/opt/models/yolov8n.onnx"
 
 # Standard COCO class IDs for road vehicles
 VEHICLE_CLASSES: dict[int, str] = {
@@ -215,11 +217,14 @@ def render_yolo_detections(image_bytes: bytes, detections: list[dict[str, Any]])
     return buf.getvalue()
 
 
-def ensure_yolo_model(settings: Settings | None = None) -> Path:
+def ensure_yolo_model(
+    model_path_env: str | None = None,
+    model_url: str | None = None,
+) -> Path:
     """Locate pre-bundled YOLOv8n ONNX weights or download them once into local cache."""
-    cfg = settings or get_settings()
-    if cfg.yolo_model_path:
-        configured = Path(cfg.yolo_model_path)
+    configured_path = model_path_env or os.getenv("YOLO_MODEL_PATH", DEFAULT_YOLO_MODEL_PATH)
+    if configured_path:
+        configured = Path(configured_path)
         if configured.exists():
             return configured
 
@@ -227,9 +232,10 @@ def ensure_yolo_model(settings: Settings | None = None) -> Path:
     if cache_path.exists() and cache_path.stat().st_size > 1_000_000:
         return cache_path
 
+    download_url = model_url or os.getenv("YOLO_MODEL_URL", DEFAULT_YOLO_MODEL_URL)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    logger.info("Downloading YOLOv8n ONNX model from %s -> %s", cfg.yolo_model_url, cache_path)
-    resp = requests.get(cfg.yolo_model_url, timeout=45)
+    logger.info("Downloading YOLOv8n ONNX model from %s -> %s", download_url, cache_path)
+    resp = requests.get(download_url, timeout=45)
     resp.raise_for_status()
     tmp_path = cache_path.with_suffix(".tmp")
     tmp_path.write_bytes(resp.content)
@@ -252,15 +258,21 @@ def detect_vehicles(
     image_bytes: bytes,
     conf_threshold: float | None = None,
     iou_threshold: float | None = None,
-    settings: Settings | None = None,
 ) -> dict[str, Any]:
     """Run CPU YOLOv8n ONNX inference on camera image bytes and summarize detected vehicles."""
-    cfg = settings or get_settings()
-    conf = cfg.yolo_conf_threshold if conf_threshold is None else float(conf_threshold)
-    iou = cfg.yolo_iou_threshold if iou_threshold is None else float(iou_threshold)
+    conf = (
+        float(os.getenv("YOLO_CONF_THRESHOLD", "0.25"))
+        if conf_threshold is None
+        else float(conf_threshold)
+    )
+    iou = (
+        float(os.getenv("YOLO_IOU_THRESHOLD", "0.45"))
+        if iou_threshold is None
+        else float(iou_threshold)
+    )
 
     try:
-        model_path = ensure_yolo_model(cfg)
+        model_path = ensure_yolo_model()
         session = _get_ort_session(str(model_path))
         input_name = session.get_inputs()[0].name
 

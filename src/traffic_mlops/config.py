@@ -38,6 +38,7 @@ class Settings(BaseSettings):
 
     # Serving & External APIs
     api_base_url: str = "http://localhost:8000"
+    vision_api_url: str = "http://localhost:8001"
     euskadi_traffic_api_url: str = "https://api.euskadi.eus/traffic/v1.0"
     open_meteo_archive_url: str = "https://archive-api.open-meteo.com/v1/archive"
     open_meteo_forecast_url: str = "https://api.open-meteo.com/v1/forecast"

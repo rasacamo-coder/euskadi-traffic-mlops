@@ -15,9 +15,73 @@ SEVERITY_COLORS: dict[str, str] = {
 EDITORIAL_CSS = """
 <style>
     .block-container {
-        padding-top: 1.4rem;
+        padding-top: 1.35rem;
         padding-bottom: 2rem;
-        max-width: 1360px;
+        max-width: 1380px;
+    }
+    section[data-testid="stSidebar"] {
+        background-color: #ffffff;
+        border-right: 1px solid #e2e8f0;
+    }
+    section[data-testid="stSidebar"] .block-container {
+        padding-top: 1.25rem;
+    }
+    .sidebar-brand {
+        border-bottom: 1px solid #e2e8f0;
+        padding-bottom: 0.75rem;
+        margin-bottom: 0.85rem;
+    }
+    .sidebar-title {
+        font-size: 1.08rem;
+        font-weight: 700;
+        color: #0f172a;
+        margin: 0;
+        letter-spacing: -0.015em;
+    }
+    .sidebar-sub {
+        font-size: 0.78rem;
+        color: #64748b;
+        margin: 0.2rem 0 0 0;
+    }
+    .sidebar-section {
+        font-size: 0.7rem;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: #64748b;
+        font-weight: 700;
+        margin: 0.9rem 0 0.4rem 0;
+    }
+    .info-callout {
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-left: 3px solid #2563eb;
+        border-radius: 8px;
+        padding: 0.75rem 0.95rem;
+        font-size: 0.86rem;
+        color: #1e293b;
+        margin-top: 0.4rem;
+    }
+    .prob-grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 0.5rem;
+        margin: 0.55rem 0 0.75rem 0;
+    }
+    .prob-cell {
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 8px;
+        padding: 0.45rem 0.65rem;
+    }
+    .prob-cell-label {
+        font-size: 0.7rem;
+        font-weight: 700;
+        color: #64748b;
+    }
+    .prob-cell-val {
+        font-size: 1.05rem;
+        font-weight: 700;
+        color: #0f172a;
     }
     header[data-testid="stHeader"] {
         background: rgba(248, 250, 252, 0.85);

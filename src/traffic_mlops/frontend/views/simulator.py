@@ -155,6 +155,10 @@ def render_simulator() -> None:
                     apply_clean_plotly_layout(fig, height=230, legend_below=False)
                     fig.update_layout(showlegend=False)
                     st.plotly_chart(fig, width="stretch")
+                    st.caption(
+                        "La confianza refleja la probabilidad asignada a la clase ganadora "
+                        "para este escenario (mayor dispersion implica mayor ambiguedad)."
+                    )
         else:
             st.info(
                 "Completa el escenario a la izquierda y pulsa Predecir severidad. "

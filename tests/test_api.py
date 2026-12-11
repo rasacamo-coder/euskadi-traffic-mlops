@@ -149,3 +149,20 @@ def test_predict_enriches_weather_from_feature_store_when_enabled(monkeypatch) -
     body = resp.json()
     assert body["predicted_severity"] in {"BAJA", "MEDIA", "ALTA"}
     assert body["model_version"] == "2"
+
+
+def test_vision_api_config_and_graceful_fallback(monkeypatch) -> None:
+    import requests as req_lib
+
+    from traffic_mlops.config import Settings
+    from traffic_mlops.frontend.api_client import call_vision_api
+
+    assert Settings().vision_api_url == "http://localhost:8001"
+
+    def _raise_conn(*_args, **_kwargs):
+        raise req_lib.ConnectionError("vision-api offline")
+
+    monkeypatch.setattr("traffic_mlops.frontend.api_client.requests.get", _raise_conn)
+    ok, payload = call_vision_api("/health", timeout=2)
+    assert ok is False
+    assert "vision-api offline" in str(payload)

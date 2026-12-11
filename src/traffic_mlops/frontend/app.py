@@ -1,60 +1,106 @@
-"""Streamlit entrypoint for Euskadi Traffic MLOps Platform."""
+"""Streamlit entrypoint with clean ordered left sidebar for Euskadi Traffic MLOps."""
 
 from __future__ import annotations
 
 import streamlit as st
 
-from traffic_mlops.frontend.api_client import call_api
+from traffic_mlops.frontend.api_client import call_api, call_vision_api
 from traffic_mlops.frontend.styles import inject_styles, status_pill_html
+from traffic_mlops.frontend.views.home import render_home
 from traffic_mlops.frontend.views.live_traffic import render_live_traffic
 from traffic_mlops.frontend.views.monitoring import render_monitoring
 from traffic_mlops.frontend.views.simulator import render_simulator
 
+PAGES = [
+    "Inicio",
+    "Mapa en vivo",
+    "Simulador",
+    "Monitorizacion MLOps",
+]
+
 st.set_page_config(
     page_title="Euskadi Traffic MLOps",
     layout="wide",
-    initial_sidebar_state="collapsed",
+    initial_sidebar_state="expanded",
 )
 
 inject_styles()
 
-ok_health, health_data = call_api("/health")
-ok_info, model_info = call_api("/model-info")
+ok_health, health_data = call_api("/health", timeout=8)
+ok_info, model_info = call_api("/model-info", timeout=8)
 if not ok_info or not isinstance(model_info, dict):
     model_info = {}
 
-if ok_health and health_data.get("model_loaded"):
-    pill = status_pill_html(
-        f"Servicio activo · Modelo v{health_data.get('model_version')} (@champion)",
+ok_vision, vision_health = call_vision_api("/health", timeout=5)
+
+if ok_health and isinstance(health_data, dict) and health_data.get("model_loaded"):
+    core_pill = status_pill_html(
+        f"API Core v{health_data.get('model_version')} (@champion)",
         ok=True,
     )
 elif ok_health:
-    pill = status_pill_html("FastAPI activo · Sin modelo @champion", ok=False)
+    core_pill = status_pill_html("API Core sin @champion", ok=False)
 else:
-    pill = status_pill_html("FastAPI no disponible", ok=False)
+    core_pill = status_pill_html("API Core no disponible", ok=False)
+
+if ok_vision and isinstance(vision_health, dict) and vision_health.get("yolo_model_exists"):
+    cams_n = int(vision_health.get("cameras_cached") or 0)
+    vision_pill = status_pill_html(f"Vision YOLO activa ({cams_n} camaras)", ok=True)
+elif ok_vision:
+    vision_pill = status_pill_html("Vision API sin pesos YOLO", ok=False)
+else:
+    vision_pill = status_pill_html("Vision YOLO no disponible", ok=False)
+
+# Allow cross-view jump buttons (e.g. from Inicio) to switch sidebar selection cleanly
+requested_page = st.session_state.pop("nav_page", None)
+if requested_page in PAGES:
+    st.session_state["nav_radio"] = requested_page
+elif st.session_state.get("nav_radio") not in PAGES:
+    st.session_state["nav_radio"] = "Inicio"
+
+with st.sidebar:
+    st.markdown(
+        """
+        <div class="sidebar-brand">
+          <p class="sidebar-title">Euskadi Traffic MLOps</p>
+          <p class="sidebar-sub">Severidad vial y clima horario</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.markdown('<div class="sidebar-section">Navegacion</div>', unsafe_allow_html=True)
+    selected_page = st.radio(
+        "Secciones",
+        PAGES,
+        key="nav_radio",
+        label_visibility="collapsed",
+    )
+
+    st.markdown('<div class="sidebar-section">Estado del sistema</div>', unsafe_allow_html=True)
+    st.markdown(core_pill, unsafe_allow_html=True)
+    st.markdown("<div style='height:0.35rem'></div>", unsafe_allow_html=True)
+    st.markdown(vision_pill, unsafe_allow_html=True)
 
 st.markdown(
     f"""
     <div class="topbar">
       <div>
-        <h1 class="topbar-title">Euskadi Traffic MLOps</h1>
+        <h1 class="topbar-title">{selected_page}</h1>
         <p class="topbar-sub">
-          Prediccion en tiempo real de severidad vial enriquecida con clima horario.
+          Prediccion de severidad vial en Euskadi enriquecida con clima horario Open-Meteo.
         </p>
       </div>
-      <div>{pill}</div>
+      <div>{core_pill}</div>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
-tab_live, tab_sim, tab_mon = st.tabs(["Trafico en vivo", "Simulador", "Monitorizacion MLOps"])
-
-with tab_live:
+if selected_page == "Inicio":
+    render_home(model_info)
+elif selected_page == "Mapa en vivo":
     render_live_traffic(model_info)
-
-with tab_sim:
+elif selected_page == "Simulador":
     render_simulator()
-
-with tab_mon:
+else:
     render_monitoring(model_info)

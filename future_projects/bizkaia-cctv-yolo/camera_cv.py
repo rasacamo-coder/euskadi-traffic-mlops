@@ -85,7 +85,7 @@ def extract_camera_cv_features(
     }
 
     if use_yolo:
-        from traffic_mlops.vision.yolo_detector import detect_vehicles
+        from yolo_detector import detect_vehicles
 
         yolo_res = detect_vehicles(image_bytes)
         if yolo_res.get("yolo_available"):

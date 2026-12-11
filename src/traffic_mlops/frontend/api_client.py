@@ -21,15 +21,17 @@ from traffic_mlops.ingestion.api_client import EuskadiTrafficClient
 
 settings = get_settings()
 API_URL = settings.api_base_url.rstrip("/")
+VISION_API_URL = settings.vision_api_url.rstrip("/")
 
 
-def call_api(
+def _call_json_service(
+    base_url: str,
     path: str,
     method: str = "GET",
     payload: Any = None,
     timeout: int = 20,
 ) -> tuple[bool, Any]:
-    url = f"{API_URL}{path}"
+    url = f"{base_url}{path}"
     try:
         if method == "POST":
             resp = requests.post(url, json=payload, timeout=timeout)
@@ -40,6 +42,19 @@ def call_api(
         return False, resp.json().get("detail", resp.text)
     except Exception as exc:
         return False, str(exc)
+
+
+def call_api(
+    path: str,
+    method: str = "GET",
+    payload: Any = None,
+    timeout: int = 20,
+) -> tuple[bool, Any]:
+    return _call_json_service(API_URL, path, method=method, payload=payload, timeout=timeout)
+
+
+def call_vision_api(path: str, timeout: int = 20) -> tuple[bool, Any]:
+    return _call_json_service(VISION_API_URL, path, method="GET", timeout=timeout)
 
 
 @st.cache_resource
@@ -71,12 +86,14 @@ def fetch_and_score_live_incidences(max_pages: int = 4) -> tuple[pd.DataFrame, s
 
     batch_payload: list[dict[str, Any]] = []
     display_rows: list[dict[str, Any]] = []
-    for item in raw_items:
+    for idx, item in enumerate(raw_items):
         lat, lon = clean_coordinates(item.get("latitude"), item.get("longitude"))
         prov = normalize_province(item.get("province"))
         road_val = normalize_road(item.get("road"))
         raw_level = item.get("incidenceLevel")
         official_sev = normalize_severity_level(raw_level)
+        pk_val = item.get("pkStart")
+        inc_id = str(item.get("incidenceId") or idx)
         batch_payload.append(
             {
                 "incidence_type": str(item.get("incidenceType") or "Otras incidencias"),
@@ -87,7 +104,7 @@ def fetch_and_score_live_incidences(max_pages: int = 4) -> tuple[pd.DataFrame, s
                 "direction": item.get("direction") or "DESCONOCIDO",
                 "latitude": None if pd.isna(lat) else float(lat),
                 "longitude": None if pd.isna(lon) else float(lon),
-                "pk_start": float(item["pkStart"]) if item.get("pkStart") else None,
+                "pk_start": float(pk_val) if pk_val else None,
                 "pk_end": float(item["pkEnd"]) if item.get("pkEnd") else None,
                 "start_date": item.get("startDate"),
                 "request_source": "streamlit_live",
@@ -95,10 +112,13 @@ def fetch_and_score_live_incidences(max_pages: int = 4) -> tuple[pd.DataFrame, s
         )
         display_rows.append(
             {
+                "inc_key": f"{inc_id}_{idx}_{road_val}_{prov}",
                 "Fecha": str(item.get("startDate") or "")[:16],
                 "Provincia": prov,
                 "Carretera": road_val,
                 "Municipio": item.get("cityTown") or "-",
+                "Sentido": item.get("direction") or "-",
+                "PK": str(pk_val) if pk_val not in (None, "") else "-",
                 "Tipo": str(item.get("incidenceType") or "Otras"),
                 "Causa": str(item.get("cause") or "-"),
                 "Nivel oficial": str(raw_level or "Sin etiqueta"),
@@ -119,8 +139,12 @@ def fetch_and_score_live_incidences(max_pages: int = 4) -> tuple[pd.DataFrame, s
 
     preds = batch_resp.get("predictions", [])
     for row, pred in zip(display_rows, preds, strict=False):
+        probs = pred.get("probabilities") or {}
         row["Prediccion"] = pred.get("predicted_severity")
         row["Confianza (%)"] = round(float(pred.get("confidence", 0.0)) * 100, 1)
+        row["prob_baja"] = round(float(probs.get("BAJA", 0.0)) * 100, 1)
+        row["prob_media"] = round(float(probs.get("MEDIA", 0.0)) * 100, 1)
+        row["prob_alta"] = round(float(probs.get("ALTA", 0.0)) * 100, 1)
         if row["Oficial"] is None:
             row["Estado"] = "Sin etiqueta"
         elif row["Oficial"] == row["Prediccion"]:
@@ -129,6 +153,13 @@ def fetch_and_score_live_incidences(max_pages: int = 4) -> tuple[pd.DataFrame, s
             row["Estado"] = "Difiere"
 
     return pd.DataFrame(display_rows), None
+
+
+@st.cache_data(ttl=90, show_spinner=False)
+def fetch_nearest_camera_analysis(lat: float, lon: float, max_km: float = 3.0) -> tuple[bool, Any]:
+    """Query the decoupled Vision/YOLO API for the closest active CCTV camera."""
+    path = f"/nearest-analyze?lat={lat:.5f}&lon={lon:.5f}&max_km={max_km:.1f}&include_images=true"
+    return call_vision_api(path, timeout=20)
 
 
 def load_monitoring_snapshot() -> dict[str, Any]:

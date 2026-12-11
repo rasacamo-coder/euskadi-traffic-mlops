@@ -267,6 +267,7 @@ services:
         condition: service_healthy
     environment:
       API_BASE_URL: ${API_BASE_URL:-http://api:8000}
+      VISION_API_URL: ${VISION_API_URL:-http://vision-api:8001}
       POSTGRES_USER: ${POSTGRES_USER:-mlops}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mlops_password}
       POSTGRES_HOST: postgres
@@ -310,5 +311,24 @@ services:
       - grafana-data:/var/lib/grafana
       - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    networks:
+      - mlops-net
+
+  vision-api:
+    build:
+      context: ./future_projects/bizkaia-cctv-yolo
+      dockerfile: Dockerfile
+    container_name: mlops-vision-api
+    restart: unless-stopped
+    environment:
+      EUSKADI_TRAFFIC_API_URL: ${EUSKADI_TRAFFIC_API_URL:-https://api.euskadi.eus/traffic/v1.0}
+      YOLO_MODEL_PATH: /opt/models/yolov8n.onnx
+    ports:
+      - "${VISION_API_PORT:-8001}:8001"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8001/health || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
     networks:
       - mlops-net
