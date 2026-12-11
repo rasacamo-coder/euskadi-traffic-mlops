@@ -14,6 +14,7 @@ from sqlalchemy import create_engine, text
 from traffic_mlops.config import get_settings
 from traffic_mlops.features.preprocessing import (
     clean_coordinates,
+    normalize_incidence_type,
     normalize_province,
     normalize_road,
     normalize_severity_level,
@@ -109,9 +110,10 @@ def fetch_and_score_live_incidences(max_pages: int = 15) -> tuple[pd.DataFrame, 
         official_sev = normalize_severity_level(raw_level)
         pk_val = item.get("pkStart")
         inc_id = str(item.get("incidenceId") or idx)
+        inc_type = normalize_incidence_type(item.get("incidenceType"))
         batch_payload.append(
             {
-                "incidence_type": str(item.get("incidenceType") or "Otras incidencias"),
+                "incidence_type": inc_type,
                 "cause": str(item.get("cause") or "Desconocida"),
                 "province": prov,
                 "road": road_val,
@@ -134,7 +136,7 @@ def fetch_and_score_live_incidences(max_pages: int = 15) -> tuple[pd.DataFrame, 
                 "Municipio": item.get("cityTown") or "-",
                 "Sentido": item.get("direction") or "-",
                 "PK": str(pk_val) if pk_val not in (None, "") else "-",
-                "Tipo": str(item.get("incidenceType") or "Otras"),
+                "Tipo": inc_type,
                 "Causa": str(item.get("cause") or "-"),
                 "Nivel oficial": str(raw_level or "Sin etiqueta"),
                 "Oficial": official_sev,

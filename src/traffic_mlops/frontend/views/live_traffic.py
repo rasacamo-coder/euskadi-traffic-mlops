@@ -10,6 +10,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+from traffic_mlops.features.preprocessing import UNPLANNED_INCIDENCE_TYPES
 from traffic_mlops.frontend.api_client import (
     fetch_active_cameras,
     fetch_and_score_live_incidences,
@@ -24,6 +25,11 @@ from traffic_mlops.frontend.styles import (
 )
 
 ROUTINE_TYPES = {"Puertos de montaña", "Vialidad invernal tramos"}
+SCOPE_OPTIONS = [
+    "Imprevistos reales (Accidente / Seguridad vial / Meteorologia)",
+    "Incluir obras planificadas",
+    "Todo (incluye puertos y vialidad invernal)",
+]
 FOCUS_OPTIONS = [
     "Todas",
     "Solo avisos nuevos (sin nivel oficial)",
@@ -238,12 +244,11 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
         return
 
     # Compact filter bar
-    f1, f2, f3, f4, f5 = st.columns([1.05, 1.5, 1.35, 1.25, 0.75])
+    f1, f2, f3, f4, f5 = st.columns([0.95, 1.85, 1.35, 1.15, 0.7])
     provs = ["Todas"] + sorted(df["Provincia"].dropna().unique().tolist())
     sel_prov = f1.selectbox("Provincia", provs)
-    sel_focus = f2.selectbox("Foco", FOCUS_OPTIONS)
-    has_non_routine = bool((~df["Tipo"].isin(ROUTINE_TYPES)).any())
-    exclude_routine = f3.checkbox("Excluir puertos y vialidad invernal", value=has_non_routine)
+    sel_scope = f2.selectbox("Alcance", SCOPE_OPTIONS)
+    sel_focus = f3.selectbox("Foco", FOCUS_OPTIONS)
     show_cameras = f4.checkbox("Mostrar camaras en el mapa", value=True)
     if f5.button("Actualizar", width="stretch"):
         fetch_and_score_live_incidences.clear()
@@ -253,7 +258,9 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
         st.rerun()
 
     filtered = df.copy()
-    if exclude_routine:
+    if sel_scope == SCOPE_OPTIONS[0]:
+        filtered = filtered[filtered["Tipo"].isin(UNPLANNED_INCIDENCE_TYPES)]
+    elif sel_scope == SCOPE_OPTIONS[1]:
         filtered = filtered[~filtered["Tipo"].isin(ROUTINE_TYPES)]
     if sel_prov != "Todas":
         filtered = filtered[filtered["Provincia"] == sel_prov]
@@ -310,9 +317,15 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
         unsafe_allow_html=True,
     )
 
-    if filtered.empty:
-        st.info("No hay incidencias que coincidan con los filtros seleccionados.")
+    if filtered.empty and cams_df.empty:
+        st.info("No hay incidencias ni camaras que coincidan con los filtros seleccionados.")
         return
+
+    if filtered.empty:
+        st.info(
+            "Sin incidencias imprevistas activas con los filtros actuales; cambia 'Alcance' "
+            "para revisar obras planificadas o clica cualquier camara en el mapa."
+        )
 
     geo = filtered.dropna(subset=["lat", "lon"]).reset_index(drop=True)
 
@@ -351,6 +364,14 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
     with col_inspector:
         st.markdown("#### Inspector de incidencia y verificacion visual")
         inspect_df = geo if not geo.empty else filtered
+        if inspect_df.empty:
+            override_cam_id = st.session_state.get("selected_cam_override")
+            if override_cam_id:
+                _render_visual_inspector(pd.Series({"lat": None, "lon": None}))
+            else:
+                st.info("Clica una camara en el mapa o amplia 'Alcance' para inspeccionar avisos.")
+            return
+
         keys_list = inspect_df["inc_key"].tolist()
         if st.session_state.get("inc_selector") not in keys_list:
             st.session_state["inc_selector"] = _pick_default_inc_key(inspect_df)

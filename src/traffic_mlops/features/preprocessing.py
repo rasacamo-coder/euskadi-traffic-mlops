@@ -36,6 +36,13 @@ WEATHER_FEATURES = [
     "is_heavy_rain",
 ]
 
+UNPLANNED_INCIDENCE_TYPES = {
+    "Accidente",
+    "Seguridad vial",
+    "Meteorológica",
+    "Retención",
+}
+
 NUMERIC_FEATURES = [
     "latitude",
     "longitude",
@@ -45,6 +52,8 @@ NUMERIC_FEATURES = [
     "hour",
     "day_of_week",
     "month",
+    "day_of_year_sin",
+    "day_of_year_cos",
     "is_weekend",
     "has_valid_coords",
     *WEATHER_FEATURES,
@@ -87,6 +96,28 @@ def normalize_road(value: Any) -> str:
     raw = re.sub(r"\s*-\s*", "-", raw)
     raw = re.sub(r"\s+", " ", raw).strip()
     return raw
+
+
+_INCIDENCE_TYPE_ALIASES: dict[str, str] = {
+    "OBRA": "Obras",
+    "OBRAS": "Obras",
+    "OTRO": "Otras incidencias",
+    "OTROS": "Otras incidencias",
+    "OTRAS INCIDENCIAS": "Otras incidencias",
+    "EVEN": "Evento",
+    "EVENTO": "Evento",
+    "METEOROLOGICA": "Meteorológica",
+    "RETENCION": "Retención",
+    "SEGURIDAD VIAL": "Seguridad vial",
+    "ACCIDENTE": "Accidente",
+}
+
+
+def normalize_incidence_type(value: Any) -> str:
+    """Unify synonymous raw incidenceType strings returned by Open Data Euskadi."""
+    cleaned = normalize_text(value, default="DESCONOCIDO")
+    key = _strip_accents(cleaned).upper()
+    return _INCIDENCE_TYPE_ALIASES.get(key, cleaned)
 
 
 def normalize_severity_level(incidence_level: Any) -> str | None:
@@ -164,7 +195,7 @@ def normalize_raw_record(record: dict[str, Any], raw_date: str) -> dict[str, Any
     return {
         "incidence_id": str(record.get("incidenceId") or "").strip(),
         "source_id": str(record.get("sourceId") or "").strip() or None,
-        "incidence_type": normalize_text(record.get("incidenceType")),
+        "incidence_type": normalize_incidence_type(record.get("incidenceType")),
         "autonomous_region": normalize_text(record.get("autonomousRegion"), default="Euskadi"),
         "province": normalize_province(record.get("province")),
         "cause": normalize_text(record.get("cause")),
@@ -204,7 +235,7 @@ def extract_features(df: pd.DataFrame) -> pd.DataFrame:
     out = pd.DataFrame(index=df.index)
 
     out["incidence_type"] = df.get("incidence_type", pd.Series("DESCONOCIDO", index=df.index)).map(
-        normalize_text
+        normalize_incidence_type
     )
     out["cause"] = df.get("cause", pd.Series("DESCONOCIDO", index=df.index)).map(normalize_text)
     out["province"] = df.get("province", pd.Series("OTRA", index=df.index)).map(normalize_province)
@@ -234,14 +265,20 @@ def extract_features(df: pd.DataFrame) -> pd.DataFrame:
             df["day_of_week"] if "day_of_week" in df.columns else 2
         ).astype(int)
         month = ts.dt.month.fillna(df["month"] if "month" in df.columns else 6).astype(int)
+        doy_fallback = pd.Series(month.astype(float) * 30.4, index=df.index)
+        day_of_year = ts.dt.dayofyear.astype(float).fillna(doy_fallback)
     else:
         hour = pd.to_numeric(df.get("hour", 12), errors="coerce").fillna(12).astype(int)
         dow = pd.to_numeric(df.get("day_of_week", 2), errors="coerce").fillna(2).astype(int)
         month = pd.to_numeric(df.get("month", 6), errors="coerce").fillna(6).astype(int)
+        day_of_year = pd.Series(month.astype(float) * 30.4, index=df.index)
 
     out["hour"] = hour.clip(0, 23)
     out["day_of_week"] = dow.clip(0, 6)
     out["month"] = month.clip(1, 12)
+    angle = 2.0 * np.pi * (day_of_year.clip(1.0, 366.0) / 365.25)
+    out["day_of_year_sin"] = np.sin(angle)
+    out["day_of_year_cos"] = np.cos(angle)
     out["is_weekend"] = (out["day_of_week"] >= 5).astype(int)
     out["time_slot"] = out["hour"].map(_compute_time_slot)
 

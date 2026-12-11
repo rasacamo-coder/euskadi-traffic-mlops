@@ -236,11 +236,16 @@ class TrafficDataLoader:
         self,
         lookback_days: int | None = None,
         exclude_routine_passes: bool = True,
+        unplanned_only: bool = False,
     ) -> pd.DataFrame:
         """Read labeled traffic incidences from PostgreSQL for training/monitoring."""
         conditions = ["severity_label IS NOT NULL"]
         params: dict[str, Any] = {}
-        if exclude_routine_passes:
+        if unplanned_only:
+            conditions.append(
+                "incidence_type IN ('Accidente', 'Seguridad vial', 'Meteorológica', 'Retención')"
+            )
+        elif exclude_routine_passes:
             conditions.append(
                 "incidence_type NOT IN ('Puertos de montaña', 'Vialidad invernal tramos')"
             )
@@ -308,11 +313,13 @@ class TrafficDataLoader:
         self,
         lookback_days: int | None = 45,
         exclude_routine_passes: bool = True,
+        unplanned_only: bool = False,
     ) -> pd.DataFrame:
         """Load labeled incidences enriched with hourly provincial weather."""
         inc_df = self.load_labeled_dataframe(
             lookback_days=lookback_days,
             exclude_routine_passes=exclude_routine_passes,
+            unplanned_only=unplanned_only,
         )
         if inc_df.empty:
             return inc_df
