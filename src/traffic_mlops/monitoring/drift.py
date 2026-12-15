@@ -6,7 +6,7 @@ import argparse
 import json
 import logging
 import tempfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,7 @@ import pandas as pd
 from botocore.exceptions import ClientError
 from evidently.metric_preset import DataDriftPreset
 from evidently.report import Report
+from scipy.spatial.distance import jensenshannon
 from sqlalchemy import create_engine, text
 
 from traffic_mlops.config import Settings, get_settings
@@ -161,6 +162,52 @@ def _upload_html_report(report: Report, settings: Settings, run_ts: datetime) ->
     return f"s3://{bucket}/{key}"
 
 
+def _compute_prediction_drift(
+    ref_labels: pd.Series,
+    loader: TrafficDataLoader,
+    current_days: int,
+) -> float | None:
+    """Measure Jensen-Shannon distance between reference labels and live serving predictions."""
+    clean_ref = ref_labels.dropna().astype(str)
+    if len(clean_ref) < 10:
+        return None
+
+    try:
+        since_ts = datetime.now(UTC) - timedelta(days=int(current_days))
+        with loader.engine.connect() as conn:
+            rows = (
+                conn.execute(
+                    text(
+                        """
+                        SELECT predicted_class
+                        FROM monitoring.prediction_logs
+                        WHERE predicted_at >= :since_ts
+                          AND predicted_class IS NOT NULL
+                        """
+                    ),
+                    {"since_ts": since_ts},
+                )
+                .scalars()
+                .all()
+            )
+    except Exception as exc:
+        logger.warning("Skipping prediction_drift computation: %s", exc)
+        return None
+
+    if len(rows) < 10:
+        return None
+
+    live_series = pd.Series([str(r) for r in rows])
+    classes = sorted(set(clean_ref.unique()).union(set(live_series.unique())))
+    ref_dist = clean_ref.value_counts(normalize=True).reindex(classes, fill_value=0.0).to_numpy()
+    live_dist = live_series.value_counts(normalize=True).reindex(classes, fill_value=0.0).to_numpy()
+
+    js_dist = float(jensenshannon(ref_dist, live_dist, base=2))
+    if np.isnan(js_dist):
+        return 0.0
+    return round(js_dist, 4)
+
+
 def _persist_metrics_to_postgres(
     summary: dict[str, Any],
     reference_window: str,
@@ -169,59 +216,63 @@ def _persist_metrics_to_postgres(
     settings: Settings,
 ) -> int:
     engine = create_engine(settings.dw_sqlalchemy_url, pool_pre_ping=True)
-    with engine.begin() as conn:
-        drift_run_id = conn.execute(
-            text(
-                """
-                INSERT INTO monitoring.drift_metrics (
-                    reference_window, current_window, n_reference, n_current,
-                    dataset_drift, drift_share, n_drifted_columns, n_total_columns,
-                    report_s3_uri
-                ) VALUES (
-                    :reference_window, :current_window, :n_reference, :n_current,
-                    :dataset_drift, :drift_share, :n_drifted_columns, :n_total_columns,
-                    :report_s3_uri
-                )
-                RETURNING id
-                """
-            ),
-            {
-                "reference_window": reference_window,
-                "current_window": current_window,
-                "n_reference": summary["n_reference"],
-                "n_current": summary["n_current"],
-                "dataset_drift": summary["dataset_drift"],
-                "drift_share": summary["drift_share"],
-                "n_drifted_columns": summary["n_drifted_columns"],
-                "n_total_columns": summary["n_total_columns"],
-                "report_s3_uri": report_s3_uri,
-            },
-        ).scalar_one()
-
-        if summary["columns"]:
-            col_rows = [
-                {
-                    "drift_run_id": int(drift_run_id),
-                    **col,
-                }
-                for col in summary["columns"]
-            ]
-            conn.execute(
+    try:
+        with engine.begin() as conn:
+            drift_run_id = conn.execute(
                 text(
                     """
-                    INSERT INTO monitoring.column_drift_metrics (
-                        drift_run_id, column_name, column_type,
-                        stattest_name, drift_score, drift_detected
+                    INSERT INTO monitoring.drift_metrics (
+                        reference_window, current_window, n_reference, n_current,
+                        dataset_drift, drift_share, n_drifted_columns, n_total_columns,
+                        prediction_drift, report_s3_uri
                     ) VALUES (
-                        :drift_run_id, :column_name, :column_type,
-                        :stattest_name, :drift_score, :drift_detected
+                        :reference_window, :current_window, :n_reference, :n_current,
+                        :dataset_drift, :drift_share, :n_drifted_columns, :n_total_columns,
+                        :prediction_drift, :report_s3_uri
                     )
+                    RETURNING id
                     """
                 ),
-                col_rows,
-            )
+                {
+                    "reference_window": reference_window,
+                    "current_window": current_window,
+                    "n_reference": summary["n_reference"],
+                    "n_current": summary["n_current"],
+                    "dataset_drift": summary["dataset_drift"],
+                    "drift_share": summary["drift_share"],
+                    "n_drifted_columns": summary["n_drifted_columns"],
+                    "n_total_columns": summary["n_total_columns"],
+                    "prediction_drift": summary.get("prediction_drift"),
+                    "report_s3_uri": report_s3_uri,
+                },
+            ).scalar_one()
 
-    return int(drift_run_id)
+            if summary["columns"]:
+                col_rows = [
+                    {
+                        "drift_run_id": int(drift_run_id),
+                        **col,
+                    }
+                    for col in summary["columns"]
+                ]
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO monitoring.column_drift_metrics (
+                            drift_run_id, column_name, column_type,
+                            stattest_name, drift_score, drift_detected
+                        ) VALUES (
+                            :drift_run_id, :column_name, :column_type,
+                            :stattest_name, :drift_score, :drift_detected
+                        )
+                        """
+                    ),
+                    col_rows,
+                )
+
+        return int(drift_run_id)
+    finally:
+        engine.dispose()
 
 
 def run_drift_monitoring(
@@ -232,48 +283,84 @@ def run_drift_monitoring(
 ) -> dict[str, Any]:
     """Compare reference historical traffic features vs recent window and store results."""
     settings = settings or get_settings()
-    df = TrafficDataLoader(settings=settings).load_enriched_labeled_dataframe(
-        lookback_days=reference_days + current_days
-    )
+    loader = TrafficDataLoader(settings=settings)
+    try:
+        df = loader.load_enriched_labeled_dataframe(lookback_days=reference_days + current_days)
 
-    if len(df) < 40:
-        raise ValueError(
-            f"Not enough warehouse rows for drift monitoring (found {len(df)}, need >= 40)."
+        if len(df) < 40:
+            raise ValueError(
+                f"Not enough warehouse rows for drift monitoring (found {len(df)}, need >= 40)."
+            )
+
+        features = extract_features(df)
+        raw_dates = (
+            pd.to_datetime(df["raw_date"], errors="coerce")
+            if "raw_date" in df.columns
+            else pd.Series(pd.NaT, index=df.index)
+        )
+        valid_dates = raw_dates.dropna()
+
+        used_date_split = False
+        if not valid_dates.empty:
+            cutoff = valid_dates.max() - pd.Timedelta(days=int(current_days))
+            cur_mask = raw_dates > cutoff
+            ref_mask = raw_dates <= cutoff
+            if int(cur_mask.sum()) >= 15 and int(ref_mask.sum()) >= 15:
+                ref_df = features.loc[ref_mask].reset_index(drop=True)
+                cur_df = features.loc[cur_mask].reset_index(drop=True)
+                ref_labels = (
+                    df.loc[ref_mask, "severity_label"]
+                    if "severity_label" in df.columns
+                    else pd.Series(dtype=str)
+                )
+                used_date_split = True
+
+        if not used_date_split:
+            split_idx = int(len(features) * 0.75)
+            ref_df = features.iloc[:split_idx].reset_index(drop=True)
+            cur_df = features.iloc[split_idx:].reset_index(drop=True)
+            ref_labels = (
+                df.iloc[:split_idx]["severity_label"]
+                if "severity_label" in df.columns
+                else pd.Series(dtype=str)
+            )
+
+        current_label = (
+            f"last_{current_days}d_simulated_drift" if simulate_drift else f"last_{current_days}d"
+        )
+        if simulate_drift:
+            cur_df = apply_synthetic_drift(cur_df)
+
+        summary, report = compute_drift_report(ref_df, cur_df)
+        summary["prediction_drift"] = _compute_prediction_drift(
+            ref_labels=ref_labels,
+            loader=loader,
+            current_days=current_days,
+        )
+        run_ts = datetime.now(UTC)
+
+        report_s3_uri = _upload_html_report(report, settings, run_ts)
+        drift_run_id = _persist_metrics_to_postgres(
+            summary=summary,
+            reference_window=f"prev_{reference_days}d",
+            current_window=current_label,
+            report_s3_uri=report_s3_uri,
+            settings=settings,
         )
 
-    features = extract_features(df)
-    split_idx = int(len(features) * 0.75)
-    ref_df = features.iloc[:split_idx].reset_index(drop=True)
-    cur_df = features.iloc[split_idx:].reset_index(drop=True)
-
-    current_label = (
-        f"last_{current_days}d_simulated_drift" if simulate_drift else f"last_{current_days}d"
-    )
-    if simulate_drift:
-        cur_df = apply_synthetic_drift(cur_df)
-
-    summary, report = compute_drift_report(ref_df, cur_df)
-    run_ts = datetime.now(UTC)
-
-    report_s3_uri = _upload_html_report(report, settings, run_ts)
-    drift_run_id = _persist_metrics_to_postgres(
-        summary=summary,
-        reference_window=f"prev_{reference_days}d",
-        current_window=current_label,
-        report_s3_uri=report_s3_uri,
-        settings=settings,
-    )
-
-    result = {
-        "drift_run_id": drift_run_id,
-        "report_s3_uri": report_s3_uri,
-        "simulate_drift": simulate_drift,
-        **summary,
-    }
-    logger.info(
-        "Drift monitoring complete: %s", {k: v for k, v in result.items() if k != "columns"}
-    )
-    return result
+        result = {
+            "drift_run_id": drift_run_id,
+            "report_s3_uri": report_s3_uri,
+            "simulate_drift": simulate_drift,
+            **summary,
+        }
+        logger.info(
+            "Drift monitoring complete: %s", {k: v for k, v in result.items() if k != "columns"}
+        )
+        return result
+    finally:
+        if loader._engine is not None:
+            loader._engine.dispose()
 
 
 def main() -> None:

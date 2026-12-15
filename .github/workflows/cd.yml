@@ -22,13 +22,20 @@ jobs:
       matrix:
         include:
           - service: mlflow
+            context: .
             dockerfile: docker/mlflow.Dockerfile
           - service: api
+            context: .
             dockerfile: docker/api.Dockerfile
           - service: frontend
+            context: .
             dockerfile: docker/frontend.Dockerfile
           - service: airflow
+            context: .
             dockerfile: airflow/Dockerfile
+          - service: vision-api
+            context: ./services/vision_api
+            dockerfile: ./services/vision_api/Dockerfile
 
     steps:
       - name: Checkout repository
@@ -57,7 +64,7 @@ jobs:
       - name: Build and push image
         uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}

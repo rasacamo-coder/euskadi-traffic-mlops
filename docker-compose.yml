@@ -23,6 +23,7 @@ x-airflow-common: &airflow-common
     MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
     MLFLOW_S3_ENDPOINT_URL: ${MINIO_ENDPOINT:-http://minio:9000}
     API_BASE_URL: ${API_BASE_URL:-http://api:8000}
+    RELOAD_API_TOKEN: ${RELOAD_API_TOKEN:-}
     EUSKADI_TRAFFIC_API_URL: ${EUSKADI_TRAFFIC_API_URL:-https://api.euskadi.eus/traffic/v1.0}
     PYTHONPATH: /opt/airflow/project/src
   volumes:
@@ -220,6 +221,11 @@ services:
       mlflow:
         condition: service_healthy
     command: scheduler
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname \"$$(hostname)\" || exit 1"]
+      interval: 30s
+      timeout: 15s
+      retries: 5
 
   api:
     build:
@@ -246,6 +252,8 @@ services:
       MLFLOW_S3_ENDPOINT_URL: ${MINIO_ENDPOINT:-http://minio:9000}
       MLFLOW_MODEL_NAME: ${MLFLOW_MODEL_NAME:-euskadi-traffic-severity}
       MLFLOW_MODEL_ALIAS: ${MLFLOW_MODEL_ALIAS:-champion}
+      RELOAD_API_TOKEN: ${RELOAD_API_TOKEN:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8501,http://127.0.0.1:8501}
     ports:
       - "${API_PORT:-8000}:8000"
     healthcheck:
@@ -268,6 +276,7 @@ services:
     environment:
       API_BASE_URL: ${API_BASE_URL:-http://api:8000}
       VISION_API_URL: ${VISION_API_URL:-http://vision-api:8001}
+      RELOAD_API_TOKEN: ${RELOAD_API_TOKEN:-}
       POSTGRES_USER: ${POSTGRES_USER:-mlops}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mlops_password}
       POSTGRES_HOST: postgres
@@ -279,12 +288,23 @@ services:
       AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
       MINIO_BUCKET_EVIDENTLY: ${MINIO_BUCKET_EVIDENTLY:-evidently-reports}
       EUSKADI_TRAFFIC_API_URL: ${EUSKADI_TRAFFIC_API_URL:-https://api.euskadi.eus/traffic/v1.0}
+      PUBLIC_MLFLOW_URL: ${PUBLIC_MLFLOW_URL:-http://localhost:5000}
+      PUBLIC_AIRFLOW_URL: ${PUBLIC_AIRFLOW_URL:-http://localhost:8080}
+      PUBLIC_MINIO_URL: ${PUBLIC_MINIO_URL:-http://localhost:9001}
+      PUBLIC_GRAFANA_URL: ${PUBLIC_GRAFANA_URL:-http://localhost:3000}
+      PUBLIC_API_DOCS_URL: ${PUBLIC_API_DOCS_URL:-http://localhost:8000/docs}
+      PUBLIC_VISION_DOCS_URL: ${PUBLIC_VISION_DOCS_URL:-http://localhost:8001/docs}
       PYTHONPATH: /app/src
     ports:
       - "8501:8501"
     volumes:
       - ./src:/app/src:ro
       - ./.streamlit:/app/.streamlit:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8501/_stcore/health || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
     networks:
       - mlops-net
 
@@ -311,12 +331,17 @@ services:
       - grafana-data:/var/lib/grafana
       - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:3000/api/health || wget -q -O- http://localhost:3000/api/health >/dev/null || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
     networks:
       - mlops-net
 
   vision-api:
     build:
-      context: ./future_projects/bizkaia-cctv-yolo
+      context: ./services/vision_api
       dockerfile: Dockerfile
     container_name: mlops-vision-api
     restart: unless-stopped

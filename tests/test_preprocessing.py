@@ -7,9 +7,11 @@ import pandas as pd
 
 from traffic_mlops.features.preprocessing import (
     ALL_MODEL_FEATURES,
+    UNPLANNED_INCIDENCE_TYPES,
     build_preprocessor,
     clean_coordinates,
     extract_features,
+    normalize_incidence_type,
     normalize_province,
     normalize_raw_record,
     normalize_severity_level,
@@ -80,3 +82,24 @@ def test_normalize_raw_record_and_extract_features() -> None:
     preprocessor = build_preprocessor()
     transformed = preprocessor.fit_transform(features)
     assert transformed.shape[0] == 1
+
+
+def test_normalize_incidence_type_and_cyclical_seasonality() -> None:
+    assert normalize_incidence_type("Obra") == "Obras"
+    assert normalize_incidence_type("OBRA") == "Obras"
+    assert normalize_incidence_type("Otros") == "Otras incidencias"
+    assert normalize_incidence_type("EVEN") == "Evento"
+    assert "Accidente" in UNPLANNED_INCIDENCE_TYPES
+    assert "Obras" not in UNPLANNED_INCIDENCE_TYPES
+
+    feats = extract_features(
+        pd.DataFrame(
+            [
+                {"incidence_type": "Accidente", "province": "BIZKAIA", "start_date": "2026-01-01"},
+                {"incidence_type": "Obra", "province": "ARABA", "start_date": "2026-07-02"},
+            ]
+        )
+    )
+    assert feats.loc[1, "incidence_type"] == "Obras"
+    assert np.isclose(feats.loc[0, "day_of_year_cos"], 1.0, atol=0.02)
+    assert feats.loc[1, "day_of_year_cos"] < -0.95

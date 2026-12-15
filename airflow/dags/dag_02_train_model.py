@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
     description=(
         "Train traffic severity models, track in MLflow/MinIO, promote @champion, reload FastAPI."
     ),
-    schedule="@weekly",
+    schedule="0 3 * * 0",
     start_date=datetime(2026, 1, 1),
     catchup=False,
     max_active_runs=1,
@@ -65,7 +65,7 @@ def train_and_register_model_dag() -> None:
         logger.info("Training outcome: %s", outcome)
         return outcome
 
-    @task(multiple_outputs=False)
+    @task(multiple_outputs=False, retries=3, retry_delay=timedelta(seconds=20))
     def reload_serving_api(outcome: dict[str, Any]) -> dict[str, Any]:
         import requests
 
@@ -77,14 +77,11 @@ def train_and_register_model_dag() -> None:
 
         settings = get_settings()
         reload_url = f"{settings.api_base_url.rstrip('/')}/reload-model"
-        try:
-            resp = requests.post(reload_url, timeout=15)
-            resp.raise_for_status()
-            logger.info("FastAPI reloaded @champion successfully: %s", resp.json())
-            return {"reloaded": True, "response": resp.json()}
-        except Exception as exc:
-            logger.warning("Could not reload FastAPI at %s (%s). Continuing.", reload_url, exc)
-            return {"reloaded": False, "reason": str(exc)}
+        headers = {"X-Reload-Token": settings.reload_api_token} if settings.reload_api_token else {}
+        resp = requests.post(reload_url, headers=headers, timeout=15)
+        resp.raise_for_status()
+        logger.info("FastAPI reloaded @champion successfully: %s", resp.json())
+        return {"reloaded": True, "response": resp.json()}
 
     training_result = train_and_evaluate()
     reload_serving_api(training_result)

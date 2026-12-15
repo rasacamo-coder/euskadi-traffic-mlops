@@ -10,16 +10,22 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from traffic_mlops.config import get_settings
 from traffic_mlops.features.preprocessing import extract_features
 from traffic_mlops.ingestion.loader import TrafficDataLoader
-from traffic_mlops.serving.model_loader import ServingState, predict_dataframe
+from traffic_mlops.serving.model_loader import (
+    ServingState,
+    explain_single_prediction,
+    extract_global_feature_importances,
+    predict_dataframe,
+)
 from traffic_mlops.serving.schemas import (
     BatchPredictionRequest,
     BatchPredictionResponse,
+    ExplanationFactor,
     HealthResponse,
     ModelInfoResponse,
     PredictionResponse,
@@ -48,9 +54,9 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=serving_state.settings.cors_origin_list,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -70,7 +76,7 @@ def _enrich_weather_rows(items: list[TrafficIncidenceInput]) -> list[dict[str, A
         return rows
 
     try:
-        loader = TrafficDataLoader(serving_state.settings)
+        loader = TrafficDataLoader(serving_state.settings, engine=serving_state.engine)
         cache: dict[tuple[str, int], dict[str, float]] = {}
         for row in rows:
             if not row.get("enrich_from_feature_store", True) or row.get("temp_c") is not None:
@@ -90,27 +96,45 @@ def _enrich_weather_rows(items: list[TrafficIncidenceInput]) -> list[dict[str, A
 
 
 def _run_inference(items: list[TrafficIncidenceInput]) -> tuple[list[PredictionResponse], float]:
-    if not serving_state.is_loaded:
-        if not serving_state.load_champion_model():
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "No @champion model is registered in MLflow yet. Run the training DAG first."
-                ),
-            )
+    with serving_state.lock:
+        if not serving_state.is_loaded:
+            if not serving_state.load_champion_model():
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        "No @champion model is registered in MLflow yet. "
+                        "Run the training DAG first."
+                    ),
+                )
+        active_model = serving_state.model
+        model_version = serving_state.model_version or "unknown"
 
     t0 = time.perf_counter()
     raw_df = pd.DataFrame(_enrich_weather_rows(items))
     features_df = extract_features(raw_df)
 
-    preds, probas_list, confidences = predict_dataframe(serving_state.model, features_df)
+    preds, probas_list, confidences = predict_dataframe(active_model, features_df)
+
+    explanations: list[list[ExplanationFactor]] = []
+    for idx, item in enumerate(items):
+        if item.include_explanation:
+            base_prob = probas_list[idx].get(preds[idx], confidences[idx])
+            raw_factors = explain_single_prediction(
+                active_model,
+                features_df.iloc[[idx]],
+                predicted_class=preds[idx],
+                base_proba=base_prob,
+            )
+            explanations.append([ExplanationFactor(**factor) for factor in raw_factors])
+        else:
+            explanations.append([])
+
     total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     per_item_ms = round(total_ms / max(len(items), 1), 2)
 
     responses: list[PredictionResponse] = []
     log_rows: list[dict[str, Any]] = []
     model_name = serving_state.settings.mlflow_model_name
-    model_version = serving_state.model_version or "unknown"
 
     for idx, item in enumerate(items):
         feat_row = features_df.iloc[idx]
@@ -122,6 +146,7 @@ def _run_inference(items: list[TrafficIncidenceInput]) -> tuple[list[PredictionR
                 model_name=model_name,
                 model_version=model_version,
                 latency_ms=per_item_ms,
+                explanation=explanations[idx],
             )
         )
         log_rows.append(
@@ -166,19 +191,30 @@ def health() -> HealthResponse:
 
 @app.get("/model-info", response_model=ModelInfoResponse, tags=["System"])
 def model_info() -> ModelInfoResponse:
-    return ModelInfoResponse(
-        model_loaded=serving_state.is_loaded,
-        model_name=serving_state.settings.mlflow_model_name,
-        model_version=serving_state.model_version,
-        model_alias=serving_state.settings.mlflow_model_alias,
-        run_id=serving_state.run_id,
-        metrics=serving_state.metrics,
-        loaded_at=serving_state.loaded_at,
-    )
+    with serving_state.lock:
+        if serving_state.is_loaded and not serving_state.feature_importances:
+            serving_state.feature_importances = extract_global_feature_importances(
+                serving_state.model
+            )
+        return ModelInfoResponse(
+            model_loaded=serving_state.is_loaded,
+            model_name=serving_state.settings.mlflow_model_name,
+            model_version=serving_state.model_version,
+            model_alias=serving_state.settings.mlflow_model_alias,
+            run_id=serving_state.run_id,
+            metrics=dict(serving_state.metrics),
+            loaded_at=serving_state.loaded_at,
+            feature_importances=dict(serving_state.feature_importances),
+        )
 
 
 @app.post("/reload-model", response_model=ModelInfoResponse, tags=["System"])
-def reload_model() -> ModelInfoResponse:
+def reload_model(
+    x_reload_token: str | None = Header(default=None, alias="X-Reload-Token"),
+) -> ModelInfoResponse:
+    expected = serving_state.settings.reload_api_token
+    if expected and x_reload_token != expected:
+        raise HTTPException(status_code=401, detail="Invalid reload token.")
     ok = serving_state.load_champion_model()
     if not ok:
         raise HTTPException(
