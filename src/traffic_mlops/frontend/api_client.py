@@ -25,6 +25,8 @@ from traffic_mlops.ingestion.api_client import EuskadiTrafficClient
 settings = get_settings()
 API_URL = settings.api_base_url.rstrip("/")
 VISION_API_URL = settings.vision_api_url.rstrip("/")
+ROUTINE_OOD_TYPES = {"Puertos de montaña", "Vialidad invernal tramos"}
+BATCH_CHUNK_SIZE = 200
 
 
 def get_service_links() -> list[tuple[str, str, str]]:
@@ -49,13 +51,14 @@ def _call_json_service(
     method: str = "GET",
     payload: Any = None,
     timeout: int = 20,
+    headers: dict[str, str] | None = None,
 ) -> tuple[bool, Any]:
     url = f"{base_url}{path}"
     try:
         if method == "POST":
-            resp = requests.post(url, json=payload, timeout=timeout)
+            resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
         else:
-            resp = requests.get(url, timeout=timeout)
+            resp = requests.get(url, headers=headers, timeout=timeout)
         if resp.ok:
             return True, resp.json()
         return False, resp.json().get("detail", resp.text)
@@ -68,8 +71,11 @@ def call_api(
     method: str = "GET",
     payload: Any = None,
     timeout: int = 20,
+    headers: dict[str, str] | None = None,
 ) -> tuple[bool, Any]:
-    return _call_json_service(API_URL, path, method=method, payload=payload, timeout=timeout)
+    return _call_json_service(
+        API_URL, path, method=method, payload=payload, timeout=timeout, headers=headers
+    )
 
 
 def call_vision_api(path: str, timeout: int = 20) -> tuple[bool, Any]:
@@ -93,8 +99,8 @@ def get_s3_client():
 
 
 @st.cache_data(ttl=120, show_spinner=False)
-def fetch_and_score_live_incidences(max_pages: int = 30) -> tuple[pd.DataFrame, str | None]:
-    """Fetch today's Open Data Euskadi incidences and score them via FastAPI batch."""
+def fetch_and_score_live_incidences(max_pages: int = 35) -> tuple[pd.DataFrame, str | None]:
+    """Fetch today's Open Data Euskadi incidences and score in-domain items in chunks."""
     client = EuskadiTrafficClient()
     try:
         raw_items = client.fetch_incidences_by_date(date.today(), max_pages=max_pages)
@@ -164,47 +170,66 @@ def fetch_and_score_live_incidences(max_pages: int = 30) -> tuple[pd.DataFrame, 
             }
         )
 
-    ok_batch, batch_resp = call_api(
-        "/predict/batch",
-        method="POST",
-        payload={"incidences": batch_payload},
-        timeout=30,
-    )
-    if not ok_batch:
-        return pd.DataFrame(), f"Error puntuando con FastAPI: {batch_resp}"
-
-    preds = batch_resp.get("predictions", [])
-    for row, pred in zip(display_rows, preds, strict=False):
-        probs = pred.get("probabilities") or {}
-        row["Prediccion"] = pred.get("predicted_severity")
-        row["Confianza (%)"] = round(float(pred.get("confidence", 0.0)) * 100, 1)
-        row["prob_baja"] = round(float(probs.get("BAJA", 0.0)) * 100, 1)
-        row["prob_media"] = round(float(probs.get("MEDIA", 0.0)) * 100, 1)
-        row["prob_alta"] = round(float(probs.get("ALTA", 0.0)) * 100, 1)
-        if row["Oficial"] is None:
-            row["Estado"] = "Sin etiqueta"
-        elif row["Oficial"] == row["Prediccion"]:
-            row["Estado"] = "Coincide"
+    in_domain_indices: list[int] = []
+    for idx, row in enumerate(display_rows):
+        if row["Tipo"] in ROUTINE_OOD_TYPES:
+            row["Prediccion"] = "RUTINARIO"
+            row["Confianza (%)"] = 0.0
+            row["prob_baja"] = 0.0
+            row["prob_media"] = 0.0
+            row["prob_alta"] = 0.0
+            row["Estado"] = "Fuera del modelo"
         else:
-            row["Estado"] = "Difiere"
+            in_domain_indices.append(idx)
+
+    for start in range(0, len(in_domain_indices), BATCH_CHUNK_SIZE):
+        chunk_idx = in_domain_indices[start : start + BATCH_CHUNK_SIZE]
+        chunk_payload = [batch_payload[i] for i in chunk_idx]
+        ok_batch, batch_resp = call_api(
+            "/predict/batch",
+            method="POST",
+            payload={"incidences": chunk_payload},
+            timeout=30,
+        )
+        if not ok_batch:
+            return pd.DataFrame(), f"Error puntuando con FastAPI: {batch_resp}"
+
+        preds = batch_resp.get("predictions", [])
+        for row_idx, pred in zip(chunk_idx, preds, strict=False):
+            row = display_rows[row_idx]
+            probs = pred.get("probabilities") or {}
+            row["Prediccion"] = pred.get("predicted_severity")
+            row["Confianza (%)"] = round(float(pred.get("confidence", 0.0)) * 100, 1)
+            row["prob_baja"] = round(float(probs.get("BAJA", 0.0)) * 100, 1)
+            row["prob_media"] = round(float(probs.get("MEDIA", 0.0)) * 100, 1)
+            row["prob_alta"] = round(float(probs.get("ALTA", 0.0)) * 100, 1)
+            if row["Oficial"] is None:
+                row["Estado"] = "Sin etiqueta"
+            elif row["Oficial"] == row["Prediccion"]:
+                row["Estado"] = "Coincide"
+            else:
+                row["Estado"] = "Difiere"
 
     return pd.DataFrame(display_rows), None
 
 
 @st.cache_data(ttl=120, show_spinner=False)
-def fetch_incidence_explanation(inc_key: str, payload_json: str) -> list[dict[str, Any]]:
-    """Fetch local XAI factors for the single selected incidence on demand."""
+def fetch_incidence_explanation(
+    inc_key: str,
+    payload_json: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Fetch local XAI factors and effective context for a selected incidence on demand."""
     _ = inc_key
     try:
         payload = json.loads(payload_json)
     except Exception:
-        return []
+        return [], {}
     payload["include_explanation"] = True
     payload["request_source"] = "streamlit_inspector"
     ok, resp = call_api("/predict", method="POST", payload=payload, timeout=15)
     if not ok or not isinstance(resp, dict):
-        return []
-    return list(resp.get("explanation") or [])
+        return [], {}
+    return list(resp.get("explanation") or []), dict(resp.get("context_applied") or {})
 
 
 @st.cache_data(ttl=90, show_spinner=False)

@@ -1,4 +1,4 @@
-"""View 0: Signature Hero banner, monospace KPIs, workflow overview, and XAI/severity guide."""
+"""View 0: Executive Summary with hero banner, live Bento KPIs, architecture & severity guide."""
 
 from __future__ import annotations
 
@@ -18,30 +18,33 @@ def render_home(model_info: dict[str, Any]) -> None:
             title="Control predictivo de severidad vial en tiempo real",
             lead=(
                 "Scoring automático de avisos de tráfico (BAJA, MEDIA, ALTA) enriquecido con "
-                "meteorología horaria de Open-Meteo, explicación local de factores clave (XAI) "
-                "y verificación visual bajo demanda con YOLOv8n sobre cámaras CCTV públicas."
+                "meteorología horaria de Open-Meteo y geometría vial offline de OpenStreetMap, "
+                "explicabilidad local (XAI), captura automática t0, alertas por Telegram y "
+                "verificación visual con YOLOv8n sobre cámaras CCTV públicas."
             ),
         ),
         unsafe_allow_html=True,
     )
 
-    cta1, cta2, cta3, _ = st.columns([1.05, 1.05, 1.25, 1.65])
-    if cta1.button("Abrir Mapa en vivo", type="primary", width="stretch"):
-        st.session_state["nav_page"] = "Mapa en vivo"
+    cta1, cta2, cta3, _ = st.columns([1.15, 1.15, 1.25, 1.45])
+    if cta1.button("Abrir Centro de Control", type="primary", width="stretch"):
+        st.session_state["nav_page"] = "Centro de Control"
         st.rerun()
-    if cta2.button("Probar Simulador", width="stretch"):
-        st.session_state["nav_page"] = "Simulador"
+    if cta2.button("Probar Simulador What-If", width="stretch"):
+        st.session_state["nav_page"] = "Simulador What-If"
         st.rerun()
-    if cta3.button("Monitorización MLOps", width="stretch"):
-        st.session_state["nav_page"] = "Monitorización MLOps"
+    if cta3.button("Observabilidad MLOps", width="stretch"):
+        st.session_state["nav_page"] = "Observabilidad MLOps"
         st.rerun()
 
-    st.markdown("<div style='height:0.55rem'></div>", unsafe_allow_html=True)
+    st.markdown("<div style='height:0.45rem'></div>", unsafe_allow_html=True)
 
-    # Live KPI cards from MLflow metadata & PostgreSQL Data Warehouse
     model_ver = model_info.get("model_version") or "-"
+    feat_ver = model_info.get("feature_set_version") or "mlflow"
     cv_f1 = (model_info.get("metrics") or {}).get("cv_f1_macro_mean")
-    cv_txt = f"CV F1 {cv_f1:.3f}" if isinstance(cv_f1, float) else "MLflow @champion"
+    cv_txt = (
+        f"{feat_ver} · CV F1 {cv_f1:.3f}" if isinstance(cv_f1, float) else f"{feat_ver} · @champion"
+    )
 
     counts_map: dict[str, int] = {}
     try:
@@ -67,17 +70,20 @@ def render_home(model_info: dict[str, Any]) -> None:
     )
     k3.markdown(
         kpi_card_html(
-            "Observaciones meteorológicas",
-            f"{counts_map.get('dw.weather_observations', 0):,}".replace(",", "."),
-            "Open-Meteo horario (3 provincias)",
+            "Tramos viales OSM offline",
+            f"{counts_map.get('dw.osm_road_segments', 0):,}".replace(",", "."),
+            "Geofabrik País Vasco (carriles/v. max)",
         ),
         unsafe_allow_html=True,
     )
     k4.markdown(
         kpi_card_html(
-            "Predicciones registradas",
-            f"{counts_map.get('monitoring.prediction_logs', 0):,}".replace(",", "."),
-            "Logs de inferencia FastAPI",
+            "Capturas t0 / Predicciones",
+            (
+                f"{counts_map.get('dw.incidence_snapshots', 0)} / "
+                f"{counts_map.get('monitoring.prediction_logs', 0):,}".replace(",", ".")
+            ),
+            "Evidencia inicial MinIO + logs FastAPI",
         ),
         unsafe_allow_html=True,
     )
@@ -87,42 +93,42 @@ def render_home(model_info: dict[str, Any]) -> None:
     steps = [
         (
             "01",
-            "Ingesta y clima horario",
-            "Airflow descarga avisos de Open Data Euskadi, archiva JSON crudo en MinIO y cruza "
-            "temperatura, lluvia y viento de Open-Meteo en PostgreSQL.",
+            "Ingesta y contexto vial",
+            "Airflow descarga avisos de Open Data Euskadi, archiva JSON en MinIO, cruza clima "
+            "horario Open-Meteo, tramos OSM offline y capturas t0 CCTV con alertas Telegram.",
         ),
         (
             "02",
             "Entrenamiento y Quality Gate",
-            "Ventana deslizante de 45 días con Walk-Forward CV, regla anti-fuga de clases y "
-            "promoción automática del @champion en MLflow.",
+            "Ventana deslizante de 45 días con Walk-Forward CV, regla anti-fuga de clases, "
+            "Permutation Importance por grupos y promoción automática del @champion.",
         ),
         (
             "03",
             "Serving XAI y visión CCTV",
-            "FastAPI (:8000) devuelve severidad, probabilidades y factores XAI; Vision API "
-            "(:8001) inspecciona con YOLOv8n la cámara más cercana.",
+            "FastAPI (:8000) resuelve clima horario real, severidad, barras de probabilidad y "
+            "factores Tornado XAI; Vision API (:8001) inspecciona cámaras con YOLOv8n.",
         ),
         (
             "04",
             "Monitorización y Drift",
-            "Evidently evalúa deriva de covariables y predicciones (JSD), guarda reportes HTML "
-            "en MinIO y alimenta tableros en Grafana.",
+            "Evidently evalúa deriva de covariables (clima + OSM) y predicciones limpias (JSD), "
+            "guarda reportes HTML en MinIO y alimenta Grafana.",
         ),
     ]
     for col, (step_num, title, desc) in zip((s1, s2, s3, s4), steps, strict=False):
         col.markdown(
             f"""
-            <div class="section-card" style="min-height:165px;">
+            <div class="section-card" style="min-height:172px;">
               <div class="section-step">PASO {step_num}</div>
               <div class="section-title">{title}</div>
-              <p style="margin:0;color:#475569;font-size:0.84rem;line-height:1.48;">{desc}</p>
+              <p style="margin:0;color:#475569;font-size:0.83rem;line-height:1.48;">{desc}</p>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-    c_left, c_right = st.columns([1.15, 1])
+    c_left, c_right = st.columns([1.12, 1])
     with c_left:
         st.markdown("#### Criterio oficial de severidad (Trafikoa / DGT)")
         st.markdown(
@@ -136,16 +142,16 @@ def render_home(model_info: dict[str, Any]) -> None:
         )
 
     with c_right:
-        st.markdown("#### Confianza y factores clave (XAI)")
+        st.markdown("#### Explicabilidad local Tornado (XAI)")
         st.markdown(
             """
             <div class="info-callout">
-              Cada aviso recibe una distribución de probabilidad entre <strong>BAJA</strong>,
-              <strong>MEDIA</strong> y <strong>ALTA</strong> junto a los 4 factores locales (XAI)
-              que más explican el resultado mediante oclusión por grupos de variables.<br><br>
-              Un <strong>90 %</strong> indica un patrón histórico inequívoco; valores cercanos al
-              <strong>50 %</strong> señalan avisos ambiguos donde merece la pena contrastar con la
-              cámara CCTV más próxima en el mapa.
+              Cada predicción calcula mediante oclusión coherente por grupos qué variables
+              <strong>refuerzan (→)</strong> o <strong>moderan (←)</strong> la clase asignada
+              en puntos porcentuales (pp), junto al contexto meteorológico y geométrico OSM
+              inyectado en tiempo real.<br><br>
+              Los boletines rutinarios de puertos de montaña y vialidad invernal se excluyen del
+              scoring automático para evitar predicciones fuera de distribución y deriva espuria.
             </div>
             """,
             unsafe_allow_html=True,

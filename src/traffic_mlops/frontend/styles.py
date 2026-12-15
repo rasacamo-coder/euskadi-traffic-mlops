@@ -1,4 +1,4 @@
-"""Nordic editorial styles, monospace KPIs, probability bars, XAI chips, and Plotly layout."""
+"""Nordic SaaS editorial styles, Top App Bar CSS, probability bars, Tornado XAI & context strips."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ SEVERITY_COLORS: dict[str, str] = {
     "BAJA": "#15803d",
     "MEDIA": "#b45309",
     "ALTA": "#b91c1c",
+    "RUTINARIO": "#64748b",
 }
 
 EDITORIAL_CSS = """
@@ -20,119 +21,75 @@ EDITORIAL_CSS = """
     html, body, [class*="css"] {
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     }
-    .block-container {
-        padding-top: 2.35rem;
-        padding-bottom: 2.2rem;
-        max-width: 1380px;
-    }
-    section[data-testid="stSidebar"] {
-        background-color: #ffffff;
-        border-right: 1px solid #e2e8f0;
-    }
-    section[data-testid="stSidebar"] .block-container {
-        padding-top: 1.1rem;
-    }
-
-    /* Sidebar brand with monogram */
-    .sidebar-brand {
-        display: flex;
-        align-items: center;
-        gap: 0.7rem;
-        border-bottom: 1px solid #e2e8f0;
-        padding-bottom: 0.85rem;
-        margin-bottom: 0.85rem;
-    }
-    .sidebar-title {
-        font-size: 1.02rem;
-        font-weight: 700;
-        color: #0f172a;
-        margin: 0;
-        letter-spacing: -0.02em;
-        line-height: 1.2;
-    }
-    .sidebar-sub {
-        font-size: 0.75rem;
-        color: #64748b;
-        margin: 0.15rem 0 0 0;
-    }
-    .sidebar-section {
-        font-size: 0.68rem;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
-        color: #64748b;
-        font-weight: 700;
-        margin: 1rem 0 0.45rem 0;
-    }
-
-    /* Pill navigation styling over Streamlit React Aria st.radio */
-    section[data-testid="stSidebar"] div[role="radiogroup"] {
-        gap: 0.25rem;
-    }
-    section[data-testid="stSidebar"] div[role="radiogroup"] label[data-testid="stRadioOption"] {
-        background: transparent;
-        border: 1px solid transparent;
-        border-radius: 8px;
-        padding: 0.44rem 0.75rem !important;
-        margin: 0 !important;
-        width: 100%;
-        transition: background-color 0.15s ease, border-color 0.15s ease;
-        cursor: pointer;
-    }
-    section[data-testid="stSidebar"]
-        div[role="radiogroup"]
-        label[data-testid="stRadioOption"]:hover {
-        background: #f1f5f9;
-    }
-    section[data-testid="stSidebar"]
-        div[role="radiogroup"]
-        label[data-testid="stRadioOption"][data-selected="true"] {
-        background: #eff6ff !important;
-        border-color: #bfdbfe !important;
-    }
-    section[data-testid="stSidebar"]
-        div[role="radiogroup"]
-        label[data-testid="stRadioOption"][data-selected="true"]
-        p {
-        color: #1d4ed8 !important;
-        font-weight: 600 !important;
-    }
-    section[data-testid="stSidebar"]
-        div[role="radiogroup"]
-        label[data-testid="stRadioOption"]
-        > div:first-child {
+    section[data-testid="stSidebar"],
+    div[data-testid="collapsedControl"] {
         display: none !important;
     }
-    section[data-testid="stSidebar"] div[role="radiogroup"] p {
-        font-size: 0.87rem !important;
-        color: #334155;
-        margin: 0;
+    .block-container {
+        padding-top: 1.35rem;
+        padding-bottom: 2.2rem;
+        max-width: 1440px;
+    }
+    header[data-testid="stHeader"] {
+        background: transparent !important;
+        height: 2.2rem !important;
     }
 
-    /* Compact stack for sidebar status pills */
-    .status-stack {
+    /* Top App Bar */
+    .app-topbar {
         display: flex;
-        flex-direction: column;
-        align-items: flex-start;
-        gap: 0.38rem;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        padding: 0.45rem 0 0.65rem 0;
+        border-bottom: 1px solid #e2e8f0;
+        margin-bottom: 0.65rem;
+        flex-wrap: wrap;
+    }
+    .app-brand {
+        display: flex;
+        align-items: center;
+        gap: 0.75rem;
+    }
+    .app-brand-title {
+        font-size: 1.12rem;
+        font-weight: 700;
+        color: #0f172a;
+        letter-spacing: -0.025em;
+        margin: 0;
+        line-height: 1.18;
+    }
+    .app-brand-sub {
+        font-size: 0.78rem;
+        color: #64748b;
+        margin: 0.12rem 0 0 0;
+    }
+    .status-row {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 0.45rem;
+        flex-wrap: nowrap;
     }
 
-    /* Service Link Chips in sidebar */
+    /* Service Link Chips inside popover */
     .service-chips {
         display: flex;
         flex-direction: column;
         gap: 0.35rem;
+        min-width: 235px;
     }
     .service-chip {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        padding: 0.4rem 0.65rem;
+        padding: 0.44rem 0.68rem;
         border-radius: 8px;
         border: 1px solid #e2e8f0;
         background: #f8fafc;
         color: #1e293b !important;
         text-decoration: none !important;
-        font-size: 0.79rem;
+        font-size: 0.8rem;
         font-weight: 500;
         transition: all 0.15s ease;
     }
@@ -156,8 +113,8 @@ EDITORIAL_CSS = """
         background: linear-gradient(135deg, #0f172a 0%, #1e293b 55%, #172554 100%);
         border: 1px solid #1e3a8a;
         border-radius: 14px;
-        padding: 1.55rem 1.75rem;
-        margin-bottom: 1.1rem;
+        padding: 1.45rem 1.7rem;
+        margin-bottom: 1rem;
         color: #f8fafc;
         box-shadow: 0 10px 25px -10px rgba(15, 23, 42, 0.35);
     }
@@ -170,49 +127,24 @@ EDITORIAL_CSS = """
         color: #93c5fd;
         background: rgba(59, 130, 246, 0.16);
         border: 1px solid rgba(147, 197, 253, 0.3);
-        padding: 0.22rem 0.6rem;
+        padding: 0.2rem 0.6rem;
         border-radius: 999px;
-        margin-bottom: 0.65rem;
+        margin-bottom: 0.55rem;
     }
     .hero-title {
-        font-size: 1.65rem;
+        font-size: 1.62rem;
         font-weight: 700;
         letter-spacing: -0.025em;
         line-height: 1.2;
-        margin: 0 0 0.5rem 0;
+        margin: 0 0 0.45rem 0;
         color: #ffffff;
     }
     .hero-lead {
-        font-size: 0.93rem;
-        line-height: 1.58;
+        font-size: 0.92rem;
+        line-height: 1.56;
         color: #cbd5e1;
         margin: 0;
-        max-width: 920px;
-    }
-
-    /* Topbar (used on subpages) */
-    .topbar {
-        display: flex;
-        align-items: flex-end;
-        justify-content: space-between;
-        border-bottom: 1px solid #e2e8f0;
-        padding-bottom: 0.85rem;
-        margin-bottom: 1rem;
-        gap: 1rem;
-        flex-wrap: wrap;
-    }
-    .topbar-title {
-        font-size: 1.52rem;
-        font-weight: 700;
-        letter-spacing: -0.025em;
-        color: #0f172a;
-        margin: 0;
-        line-height: 1.2;
-    }
-    .topbar-sub {
-        font-size: 0.87rem;
-        color: #64748b;
-        margin: 0.2rem 0 0 0;
+        max-width: 960px;
     }
 
     /* Status pills with pulsing live indicator */
@@ -224,14 +156,15 @@ EDITORIAL_CSS = """
     .status-pill {
         display: inline-flex;
         align-items: center;
-        gap: 0.45rem;
-        padding: 0.3rem 0.72rem;
+        gap: 0.42rem;
+        padding: 0.28rem 0.68rem;
         border-radius: 999px;
-        font-size: 0.76rem;
+        font-size: 0.75rem;
         font-weight: 600;
         border: 1px solid #e2e8f0;
         background: #ffffff;
         color: #0f172a;
+        white-space: nowrap;
     }
     .status-dot {
         width: 8px;
@@ -244,51 +177,58 @@ EDITORIAL_CSS = """
         animation: pulse-live 2.2s infinite;
     }
 
-    /* KPI cards */
+    /* Compact Bento KPI cards */
     .kpi-card {
         background: #ffffff;
         border: 1px solid #e2e8f0;
         border-top: 3px solid #0f172a;
         border-radius: 10px;
-        padding: 0.85rem 1.05rem;
-        min-height: 118px;
-        margin-bottom: 0.65rem;
+        padding: 0.72rem 0.95rem;
+        min-height: 112px;
+        margin-bottom: 0.5rem;
         box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
     }
     .kpi-label {
-        font-size: 0.71rem;
+        font-size: 0.69rem;
         text-transform: uppercase;
         letter-spacing: 0.06em;
         color: #64748b;
         font-weight: 600;
-        margin-bottom: 0.25rem;
+        margin-bottom: 0.2rem;
     }
     .kpi-value {
         font-family: 'JetBrains Mono', monospace;
         font-variant-numeric: tabular-nums;
-        font-size: 1.48rem;
+        font-size: 1.38rem;
         font-weight: 700;
         color: #0f172a;
-        line-height: 1.2;
+        line-height: 1.18;
     }
     .kpi-note {
-        font-size: 0.78rem;
+        font-size: 0.76rem;
         color: #475569;
-        margin-top: 0.25rem;
+        margin-top: 0.2rem;
     }
 
-    /* Numbered workflow & section cards */
+    /* Bento section titles & workflow cards */
+    .bento-head {
+        font-size: 0.92rem;
+        font-weight: 700;
+        color: #0f172a;
+        margin: 0 0 0.45rem 0;
+        letter-spacing: -0.01em;
+    }
     .section-card {
         background: #ffffff;
         border: 1px solid #e2e8f0;
         border-radius: 10px;
-        padding: 1rem 1.15rem;
-        margin-bottom: 0.85rem;
+        padding: 0.9rem 1.05rem;
+        margin-bottom: 0.7rem;
         box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
     }
     .section-step {
         font-family: 'JetBrains Mono', monospace;
-        font-size: 0.72rem;
+        font-size: 0.71rem;
         font-weight: 700;
         color: #1d4ed8;
         background: #eff6ff;
@@ -296,32 +236,31 @@ EDITORIAL_CSS = """
         display: inline-block;
         padding: 0.1rem 0.45rem;
         border-radius: 5px;
-        margin-bottom: 0.45rem;
+        margin-bottom: 0.42rem;
     }
     .section-title {
-        font-size: 0.96rem;
+        font-size: 0.95rem;
         font-weight: 700;
         color: #0f172a;
-        margin: 0 0 0.45rem 0;
+        margin: 0 0 0.4rem 0;
     }
-
     .info-callout {
         background: #f8fafc;
         border: 1px solid #e2e8f0;
         border-left: 3px solid #2563eb;
         border-radius: 8px;
-        padding: 0.8rem 1rem;
-        font-size: 0.86rem;
+        padding: 0.65rem 0.85rem;
+        font-size: 0.81rem;
         color: #1e293b;
-        line-height: 1.5;
+        line-height: 1.45;
     }
     .sev-pill {
         display: inline-flex;
         align-items: center;
-        gap: 0.38rem;
-        padding: 0.22rem 0.65rem;
+        gap: 0.36rem;
+        padding: 0.2rem 0.62rem;
         border-radius: 999px;
-        font-size: 0.77rem;
+        font-size: 0.76rem;
         font-weight: 700;
     }
 
@@ -329,14 +268,14 @@ EDITORIAL_CSS = """
     .prob-bars {
         display: grid;
         grid-template-columns: repeat(3, 1fr);
-        gap: 0.55rem;
-        margin: 0.7rem 0 0.3rem 0;
+        gap: 0.48rem;
+        margin: 0.55rem 0 0.25rem 0;
     }
     .prob-bar-card {
         background: #f8fafc;
         border: 1px solid #e2e8f0;
         border-radius: 8px;
-        padding: 0.5rem 0.65rem;
+        padding: 0.45rem 0.6rem;
     }
     .prob-bar-card.active {
         background: #ffffff;
@@ -346,18 +285,18 @@ EDITORIAL_CSS = """
         display: flex;
         justify-content: space-between;
         align-items: baseline;
-        gap: 0.45rem;
-        margin-bottom: 0.35rem;
+        gap: 0.4rem;
+        margin-bottom: 0.28rem;
     }
     .prob-bar-lbl {
-        font-size: 0.69rem;
+        font-size: 0.68rem;
         font-weight: 700;
         color: #64748b;
         letter-spacing: 0.04em;
     }
     .prob-bar-pct {
         font-family: 'JetBrains Mono', monospace;
-        font-size: 0.92rem;
+        font-size: 0.88rem;
         font-weight: 700;
         color: #0f172a;
     }
@@ -373,60 +312,121 @@ EDITORIAL_CSS = """
         border-radius: 999px;
     }
 
-    /* XAI Factor Chips */
+    /* Divergent XAI Tornado Bars */
     .xai-wrap {
-        margin-top: 0.7rem;
-        padding-top: 0.65rem;
+        margin-top: 0.55rem;
+        padding-top: 0.55rem;
         border-top: 1px solid #e2e8f0;
     }
+    .xai-heading-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 0.5rem;
+        margin-bottom: 0.42rem;
+        flex-wrap: wrap;
+    }
     .xai-heading {
-        font-size: 0.72rem;
+        font-size: 0.7rem;
         font-weight: 700;
         text-transform: uppercase;
         letter-spacing: 0.06em;
+        color: #475569;
+    }
+    .xai-legend {
+        font-size: 0.68rem;
         color: #64748b;
-        margin-bottom: 0.4rem;
     }
-    .xai-chips {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 0.4rem;
-    }
-    .xai-chip {
-        display: inline-flex;
+    .tornado-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1.35fr) 1.05fr 66px;
         align-items: center;
-        gap: 0.4rem;
-        background: #f8fafc;
-        border: 1px solid #cbd5e1;
-        border-radius: 8px;
-        padding: 0.28rem 0.58rem;
-        font-size: 0.78rem;
-        color: #1e293b;
+        gap: 0.5rem;
+        padding: 0.28rem 0;
+        font-size: 0.77rem;
     }
-    .xai-delta-up {
-        font-family: 'JetBrains Mono', monospace;
-        font-size: 0.73rem;
-        font-weight: 700;
-        color: #1d4ed8;
+    .tornado-lbl {
+        color: #0f172a;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
-    .xai-delta-down {
-        font-family: 'JetBrains Mono', monospace;
-        font-size: 0.73rem;
-        font-weight: 700;
+    .tornado-lbl span {
         color: #64748b;
+        font-weight: 400;
+    }
+    .tornado-track {
+        position: relative;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        height: 10px;
+        background: #f1f5f9;
+        border: 1px solid #e2e8f0;
+        border-radius: 999px;
+        overflow: hidden;
+    }
+    .tornado-axis {
+        position: absolute;
+        left: 50%;
+        top: 0;
+        bottom: 0;
+        width: 1px;
+        background: #94a3b8;
+        z-index: 2;
+    }
+    .tornado-half-left {
+        display: flex;
+        justify-content: flex-end;
+        align-items: center;
+    }
+    .tornado-half-right {
+        display: flex;
+        justify-content: flex-start;
+        align-items: center;
+    }
+    .tornado-bar-left {
+        height: 100%;
+        background: #64748b;
+        border-radius: 999px 0 0 999px;
+    }
+    .tornado-bar-right {
+        height: 100%;
+        border-radius: 0 999px 999px 0;
+    }
+    .tornado-val {
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 0.72rem;
+        font-weight: 700;
+        text-align: right;
     }
 
-    header[data-testid="stHeader"] {
-        background: transparent !important;
+    /* Effective context strip */
+    .ctx-strip {
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 8px;
+        padding: 0.55rem 0.75rem;
+        margin-top: 0.55rem;
+        font-size: 0.78rem;
+        color: #334155;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.45rem 0.9rem;
     }
+    .ctx-tag {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.28rem;
+    }
+
     div[data-testid="stMetricValue"] {
         font-family: 'JetBrains Mono', monospace !important;
-        font-size: 1.4rem !important;
+        font-size: 1.32rem !important;
         color: #0f172a !important;
         font-weight: 700 !important;
     }
     div[data-testid="stMetricLabel"] {
-        font-size: 0.78rem !important;
+        font-size: 0.76rem !important;
         color: #64748b !important;
     }
 </style>
@@ -511,29 +511,130 @@ def probability_bars_html(
     return f'<div class="prob-bars">{"".join(cards)}</div>'
 
 
-def explanation_chips_html(factors: list[dict[str, Any]] | None) -> str:
+def explanation_tornado_html(
+    factors: list[dict[str, Any]] | None,
+    predicted_sev: str = "",
+) -> str:
+    """Render divergent Tornado bars showing whether each factor reinforces or moderates."""
     if not factors:
         return ""
-    chips: list[str] = []
-    for item in factors[:4]:
+    top_factors = factors[:4]
+    max_abs = max((abs(float(f.get("impact", 0.0))) for f in top_factors), default=0.05)
+    scale_max = max(max_abs, 0.03)
+    sev_key = str(predicted_sev or "estimada").upper()
+    pos_color = SEVERITY_COLORS.get(sev_key, "#2563eb")
+    if pos_color == "#64748b":
+        pos_color = "#2563eb"
+
+    rows_html: list[str] = []
+    for item in top_factors:
         feat = html.escape(str(item.get("feature", "")))
         val = html.escape(str(item.get("value", "")))
-        impact_pp = float(item.get("impact", 0.0)) * 100.0
-        direction = str(item.get("direction", "up"))
-        sign = "+" if impact_pp >= 0 else ""
-        cls = "xai-delta-up" if direction == "up" else "xai-delta-down"
-        chips.append(
-            '<span class="xai-chip">'
-            f"<strong>{feat}:</strong> {val} "
-            f'<span class="{cls}">{sign}{impact_pp:.1f} pp</span>'
-            "</span>"
+        impact = float(item.get("impact", 0.0))
+        impact_pp = impact * 100.0
+        pct_width = min(100.0, (abs(impact) / scale_max) * 100.0)
+        is_pos = impact >= 0
+        sign = "+" if is_pos else ""
+        val_color = pos_color if is_pos else "#475569"
+        left_bar = (
+            ""
+            if is_pos
+            else f'<div class="tornado-bar-left" style="width:{pct_width:.1f}%;"></div>'
         )
+        right_bar = (
+            f'<div class="tornado-bar-right" style="width:{pct_width:.1f}%;'
+            f'background:{pos_color};"></div>'
+            if is_pos
+            else ""
+        )
+        rows_html.append(
+            '<div class="tornado-row">'
+            f'<div class="tornado-lbl" title="{feat}: {val}">'
+            f"<strong>{feat}</strong> <span>· {val}</span></div>"
+            '<div class="tornado-track">'
+            '<div class="tornado-axis"></div>'
+            f'<div class="tornado-half-left">{left_bar}</div>'
+            f'<div class="tornado-half-right">{right_bar}</div>'
+            "</div>"
+            f'<div class="tornado-val" style="color:{val_color};">{sign}{impact_pp:.1f} pp</div>'
+            "</div>"
+        )
+
     return (
         '<div class="xai-wrap">'
-        '<div class="xai-heading">Factores clave de esta predicción (XAI)</div>'
-        f'<div class="xai-chips">{"".join(chips)}</div>'
+        '<div class="xai-heading-row">'
+        f'<div class="xai-heading">Factores clave sobre {html.escape(sev_key)} (XAI)</div>'
+        '<div class="xai-legend">← modera &nbsp;|&nbsp; refuerza →</div>'
+        "</div>"
+        f"{''.join(rows_html)}"
         "</div>"
     )
+
+
+def explanation_chips_html(factors: list[dict[str, Any]] | None) -> str:
+    """Backwards-compatible alias delegating to Tornado XAI visualization."""
+    return explanation_tornado_html(factors)
+
+
+def context_applied_html(ctx: dict[str, Any] | None) -> str:
+    """Render effective runtime weather + OSM road attributes injected by FastAPI."""
+    if not ctx:
+        return ""
+    tags: list[str] = []
+    w_src = ctx.get("weather_source")
+    src_lbl = {
+        "feature_store": "PostgreSQL",
+        "manual": "Manual",
+        "imputed": "Mediana",
+    }.get(str(w_src), "Automático")
+
+    hour = ctx.get("hour")
+    slot = ctx.get("time_slot")
+    if hour is not None:
+        tags.append(
+            f'<span class="ctx-tag"><strong>Hora efectiva:</strong> {int(hour):02d}:00 UTC '
+            f"({html.escape(str(slot or '-'))})</span>"
+        )
+
+    temp = ctx.get("temp_c")
+    precip = ctx.get("precip_mm")
+    wind = ctx.get("wind_gust_kmh")
+    w_parts: list[str] = []
+    if temp is not None:
+        w_parts.append(f"{float(temp):.1f} °C")
+    if precip is not None:
+        w_parts.append(f"{float(precip):.1f} mm/h")
+    if wind is not None:
+        w_parts.append(f"racha {float(wind):.0f} km/h")
+    if w_parts:
+        tags.append(
+            f'<span class="ctx-tag"><strong>Clima ({html.escape(src_lbl)}):</strong> '
+            f"{html.escape(' · '.join(w_parts))}</span>"
+        )
+    else:
+        tags.append(f'<span class="ctx-tag"><strong>Clima:</strong> {html.escape(src_lbl)}</span>')
+
+    hw = ctx.get("osm_highway")
+    lanes = ctx.get("osm_lanes")
+    spd = ctx.get("osm_maxspeed")
+    osm_parts: list[str] = []
+    if hw:
+        osm_parts.append(str(hw))
+    if lanes is not None:
+        osm_parts.append(f"{int(lanes)} carriles")
+    if spd is not None:
+        osm_parts.append(f"{int(spd)} km/h")
+    if ctx.get("osm_is_tunnel") == 1:
+        osm_parts.append("túnel")
+    if osm_parts:
+        tags.append(
+            f'<span class="ctx-tag"><strong>Vía OSM:</strong> '
+            f"{html.escape(' · '.join(osm_parts))}</span>"
+        )
+
+    if not tags:
+        return ""
+    return f'<div class="ctx-strip">{"".join(tags)}</div>'
 
 
 def apply_clean_plotly_layout(fig: Any, height: int = 440, legend_below: bool = True) -> Any:

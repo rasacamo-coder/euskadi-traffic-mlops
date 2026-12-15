@@ -25,7 +25,9 @@ def test_alert_security_allowlist_and_secret_redaction() -> None:
 
 
 def test_notifier_opt_in_and_filtering(monkeypatch) -> None:
-    notifier = AlertNotifier(Settings())
+    notifier = AlertNotifier(
+        Settings(telegram_bot_token="", telegram_chat_id="", alert_webhook_url="")
+    )
     res = notifier.notify_new_incidence({"incidence_type": "Accidente", "road": "A-8"})
     assert res == {"sent": False, "reason": "not_configured"}
 
@@ -57,6 +59,9 @@ def test_notifier_opt_in_and_filtering(monkeypatch) -> None:
             "camera_name": "Bomberos Artaza",
             "distance_km": 0.01,
             "vehicle_count": 8,
+            "predicted_severity": "ALTA",
+            "confidence_pct": 81.0,
+            "xai_top_factor": "Causa reportada: Alcance",
             "datex2_summary": "Alcance · tramo afectado: 3.0 km",
             "osm_summary": "Vía rápida · 3 carril(es)",
         },
@@ -67,6 +72,7 @@ def test_notifier_opt_in_and_filtering(monkeypatch) -> None:
     assert len(calls) == 1
     assert calls[0]["url"].endswith("/sendPhoto")
     assert "Bomberos Artaza" in calls[0]["data"]["caption"]
+    assert "Factor clave (XAI): Causa reportada: Alcance" in calls[0]["data"]["caption"]
 
 
 def test_notifier_never_leaks_token_on_network_error(monkeypatch, caplog) -> None:

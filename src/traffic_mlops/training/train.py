@@ -26,12 +26,16 @@ from sklearn.pipeline import Pipeline
 
 from traffic_mlops.config import Settings, get_settings
 from traffic_mlops.features.preprocessing import (
+    OSM_NUMERIC_FEATURES,
     WEATHER_FEATURES,
     build_preprocessor,
     extract_features,
 )
 from traffic_mlops.ingestion.loader import TrafficDataLoader
-from traffic_mlops.serving.model_loader import align_features_for_model
+from traffic_mlops.serving.model_loader import (
+    align_features_for_model,
+    compute_semantic_permutation_importances,
+)
 from traffic_mlops.training.evaluate import (
     build_evaluation_summary,
     compute_classification_metrics,
@@ -50,6 +54,7 @@ class TrainingCandidateResult:
     pipeline: Pipeline
     metrics: dict[str, float]
     summary: dict[str, Any]
+    permutation_importances: dict[str, float]
     run_id: str | None = None
 
 
@@ -253,6 +258,7 @@ def _inspect_current_champion(
     return {
         "has_existing_champion": True,
         "champion_version": str(mv.version),
+        "champion_feature_set_version": champ_params.get("feature_set_version"),
         "champion_train_end_date": champ_train_end,
         "clean_future_rows": clean_future_rows,
         "champion_clean_future_f1": champion_clean_future_f1,
@@ -267,6 +273,7 @@ def train_and_register(
     settings: Settings | None = None,
     use_mlflow: bool = True,
     min_improvement: float = 0.0,
+    allow_schema_upgrade: bool = False,
 ) -> dict[str, Any]:
     """Train candidates with Walk-Forward CV, log to MLflow, and apply 3-rule promotion gate."""
     settings = settings or get_settings()
@@ -285,9 +292,18 @@ def train_and_register(
     y = labeled["severity_label"].astype(str)
 
     has_weather = bool(X[WEATHER_FEATURES].notna().any().any())
-    feature_set_version = "v2_weather" if has_weather else "v1_base"
+    has_osm = bool(
+        (X["osm_highway"] != "DESCONOCIDO").any() or X[OSM_NUMERIC_FEATURES].notna().any().any()
+    )
+    if has_weather and has_osm:
+        feature_set_version = "v3_weather_osm"
+    elif has_weather:
+        feature_set_version = "v2_weather"
+    else:
+        feature_set_version = "v1_base"
     coverage_metrics = {
         "weather_coverage_pct": round(float(X["temp_c"].notna().mean() * 100.0), 2),
+        "osm_coverage_pct": round(float((X["osm_highway"] != "DESCONOCIDO").mean() * 100.0), 2),
     }
 
     X_train, X_val, y_train, y_val, train_idx, val_idx, split_strategy = split_train_validation(
@@ -334,6 +350,7 @@ def train_and_register(
             **coverage_metrics,
         }
         summary = build_evaluation_summary(y_val, y_pred, classes=classes)
+        perm_importances = compute_semantic_permutation_importances(pipe, X_val, y_val)
 
         run_id: str | None = None
         if use_mlflow:
@@ -364,6 +381,13 @@ def train_and_register(
                     )
                     mlflow.log_artifact(str(summary_path), artifact_path="evaluation")
 
+                    perm_path = Path(tmpdir) / "permutation_importances.json"
+                    perm_path.write_text(
+                        json.dumps(perm_importances, indent=2, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                    mlflow.log_artifact(str(perm_path), artifact_path="evaluation")
+
                 signature = infer_signature(X_train.head(5), pipe.predict(X_train.head(5)))
                 mlflow.sklearn.log_model(
                     sk_model=pipe,
@@ -379,6 +403,7 @@ def train_and_register(
                 pipeline=pipe,
                 metrics=metrics,
                 summary=summary,
+                permutation_importances=perm_importances,
                 run_id=run_id,
             )
         )
@@ -422,6 +447,20 @@ def train_and_register(
         promoted = decision.promote
         promotion_strategy = decision.strategy
         promotion_reason = decision.reason
+
+        if (
+            not promoted
+            and allow_schema_upgrade
+            and decision.strategy != "quality_floor"
+            and champ_info.get("champion_feature_set_version") != feature_set_version
+        ):
+            promoted = True
+            promotion_strategy = "schema_upgrade"
+            promotion_reason = (
+                f"Intentional schema upgrade from "
+                f"{champ_info.get('champion_feature_set_version')} "
+                f"to {feature_set_version} passing quality floor."
+            )
 
         if promoted:
             client.set_registered_model_alias(
@@ -470,6 +509,7 @@ def main() -> None:
     parser.add_argument("--lookback-days", type=int, default=45)
     parser.add_argument("--no-mlflow", action="store_true")
     parser.add_argument("--min-improvement", type=float, default=0.0)
+    parser.add_argument("--allow-schema-upgrade", action="store_true")
     args = parser.parse_args()
 
     df = TrafficDataLoader().load_enriched_labeled_dataframe(lookback_days=args.lookback_days)
@@ -477,6 +517,7 @@ def main() -> None:
         df,
         use_mlflow=not args.no_mlflow,
         min_improvement=args.min_improvement,
+        allow_schema_upgrade=args.allow_schema_upgrade,
     )
     print(json.dumps(outcome, indent=2, ensure_ascii=False))
 

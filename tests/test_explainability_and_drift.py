@@ -199,3 +199,78 @@ def test_drift_monitoring_date_split_and_prediction_drift(monkeypatch) -> None:
     assert result["prediction_drift"] is not None
     assert 0.0 <= result["prediction_drift"] <= 1.0
     assert persisted["summary"]["prediction_drift"] == result["prediction_drift"]
+
+
+def test_permutation_importances_and_frontend_chunking_filters_ood(monkeypatch) -> None:
+    from traffic_mlops.frontend import api_client as fe_client
+    from traffic_mlops.serving.model_loader import (
+        _CATEGORICAL_NEUTRAL_VALUES,
+        compute_semantic_permutation_importances,
+    )
+
+    assert _CATEGORICAL_NEUTRAL_VALUES["time_slot"] == "mediodia"
+    assert _CATEGORICAL_NEUTRAL_VALUES["road_clean"] == "DESCONOCIDA"
+
+    pipe, feats = _sample_pipeline()
+    y = pd.Series(pipe.predict(feats))
+    perm_imp = compute_semantic_permutation_importances(pipe, feats, y, n_repeats=2)
+    assert perm_imp
+    assert abs(sum(perm_imp.values()) - 1.0) <= 0.03
+
+    # Build 260 in-domain + 150 OOD routine rows -> should chunk into [200, 60] without hitting 500
+    raw_items = [
+        {
+            "incidenceId": f"acc-{i}",
+            "incidenceType": "Accidente",
+            "province": "BIZKAIA",
+            "road": "A-8",
+            "latitude": 43.26,
+            "longitude": -2.93,
+            "startDate": "2026-12-15T18:05:03",
+        }
+        for i in range(260)
+    ] + [
+        {
+            "incidenceId": f"puerto-{i}",
+            "incidenceType": "Puertos de montaña",
+            "province": "ARABA",
+            "road": "A-2622",
+            "latitude": 42.90,
+            "longitude": -2.85,
+            "startDate": "2026-12-15T06:00:00",
+        }
+        for i in range(150)
+    ]
+
+    class _FakeTrafficClient:
+        def fetch_incidences_by_date(self, _d, max_pages=35):
+            return raw_items
+
+    batch_sizes: list[int] = []
+
+    def _fake_call_api(path: str, method: str = "GET", payload=None, **_kwargs):
+        assert path == "/predict/batch"
+        assert method == "POST"
+        batch_sizes.append(len(payload["incidences"]))
+        return True, {
+            "predictions": [
+                {
+                    "predicted_severity": "MEDIA",
+                    "confidence": 0.72,
+                    "probabilities": {"BAJA": 0.14, "MEDIA": 0.72, "ALTA": 0.14},
+                }
+                for _ in payload["incidences"]
+            ]
+        }
+
+    fe_client.fetch_and_score_live_incidences.clear()
+    monkeypatch.setattr(fe_client, "EuskadiTrafficClient", _FakeTrafficClient)
+    monkeypatch.setattr(fe_client, "call_api", _fake_call_api)
+
+    df, err = fe_client.fetch_and_score_live_incidences(max_pages=35)
+    assert err is None
+    assert len(df) == 410
+    assert batch_sizes == [200, 60]
+    assert int((df["Prediccion"] == "RUTINARIO").sum()) == 150
+    assert int((df["Estado"] == "Fuera del modelo").sum()) == 150
+    fe_client.fetch_and_score_live_incidences.clear()

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import mlflow
@@ -13,6 +15,7 @@ import mlflow.sklearn
 import numpy as np
 import pandas as pd
 from mlflow.tracking import MlflowClient
+from sklearn.metrics import f1_score
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
@@ -60,11 +63,11 @@ SEMANTIC_FEATURE_GROUPS: list[tuple[str, list[str]]] = [
 
 _CATEGORICAL_NEUTRAL_VALUES: dict[str, str] = {
     "incidence_type": "DESCONOCIDO",
-    "cause": "Desconocida",
-    "province": "DESCONOCIDO",
-    "road_clean": "OTRA",
+    "cause": "DESCONOCIDO",
+    "province": "OTRA",
+    "road_clean": "DESCONOCIDA",
     "direction_clean": "DESCONOCIDO",
-    "time_slot": "dia",
+    "time_slot": "mediodia",
     "osm_highway": "DESCONOCIDO",
 }
 
@@ -224,7 +227,9 @@ def explain_single_prediction(
             continue
         row_copy = base_series.copy()
         for col in present_cols:
-            if col in _CATEGORICAL_NEUTRAL_VALUES:
+            if col == "hour" and group_label == "Franja horaria":
+                row_copy[col] = 12
+            elif col in _CATEGORICAL_NEUTRAL_VALUES:
                 row_copy[col] = _CATEGORICAL_NEUTRAL_VALUES[col]
             else:
                 row_copy[col] = np.nan
@@ -259,17 +264,67 @@ def explain_single_prediction(
     return factors[:top_k]
 
 
+def compute_semantic_permutation_importances(
+    model: Any,
+    X_val: pd.DataFrame,
+    y_val: pd.Series,
+    n_repeats: int = 5,
+    random_state: int = 42,
+) -> dict[str, float]:
+    """Compute out-of-sample permutation importance by semantic group (mitigates Gini bias)."""
+    if model is None or X_val.empty or len(X_val) != len(y_val):
+        return extract_global_feature_importances(model)
+
+    X_aligned = align_features_for_model(model, X_val)
+    try:
+        base_f1 = float(f1_score(y_val, model.predict(X_aligned), average="macro", zero_division=0))
+    except Exception:
+        return extract_global_feature_importances(model)
+
+    rng = np.random.default_rng(random_state)
+    grouped_drops: dict[str, float] = {}
+
+    for group_label, cols in SEMANTIC_FEATURE_GROUPS:
+        present = [c for c in cols if c in X_aligned.columns]
+        if not present:
+            continue
+        scores: list[float] = []
+        for _ in range(max(n_repeats, 1)):
+            df_perm = X_aligned.copy()
+            perm_idx = rng.permutation(len(X_aligned))
+            df_perm[present] = X_aligned[present].iloc[perm_idx].to_numpy()
+            perm_f1 = float(
+                f1_score(y_val, model.predict(df_perm), average="macro", zero_division=0)
+            )
+            scores.append(perm_f1)
+        drop = max(0.0, base_f1 - float(np.mean(scores)))
+        if drop > 0.0:
+            grouped_drops[group_label] = drop
+
+    total = sum(grouped_drops.values())
+    if total <= 0.0:
+        return extract_global_feature_importances(model)
+
+    normalized = {k: round(v / total, 4) for k, v in grouped_drops.items()}
+    return dict(sorted(normalized.items(), key=lambda kv: kv[1], reverse=True))
+
+
 class ServingState:
     """Holds the active scikit-learn pipeline loaded from MLflow and DB logging engine."""
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
         self.lock = threading.RLock()
+        self._osm_lock = threading.Lock()
         self.model: Any = None
         self.model_version: str | None = None
         self.run_id: str | None = None
         self.metrics: dict[str, float] = {}
         self.feature_importances: dict[str, float] = {}
+        self.feature_set_version: str | None = None
+        self.n_features: int | None = None
+        self.permutation_importances: dict[str, float] = {}
+        self.evaluation_summary: dict[str, Any] = {}
         self.loaded_at: str | None = None
         self._engine: Engine | None = None
         self._osm_index: Any = None
@@ -283,7 +338,7 @@ class ServingState:
         if refresh or (self._osm_index is None and (now - self._osm_checked_at) >= 60.0):
             from traffic_mlops.ingestion.osm_loader import OSMRoadIndex
 
-            with self.lock:
+            with self._osm_lock:
                 if refresh or (
                     self._osm_index is None and (time.monotonic() - self._osm_checked_at) >= 60.0
                 ):
@@ -320,6 +375,35 @@ class ServingState:
             run = client.get_run(mv.run_id)
             loaded_model = mlflow.sklearn.load_model(model_uri)
             importances = extract_global_feature_importances(loaded_model)
+            run_params = run.data.params or {}
+            feat_ver = run_params.get("feature_set_version")
+            raw_nf = run_params.get("n_features")
+            n_feat = int(raw_nf) if raw_nf and str(raw_nf).isdigit() else None
+
+            perm_imp: dict[str, float] = {}
+            eval_summary: dict[str, Any] = {}
+            try:
+                eval_artifacts = {a.path for a in client.list_artifacts(mv.run_id, "evaluation")}
+            except Exception:
+                eval_artifacts = set()
+
+            if "evaluation/permutation_importances.json" in eval_artifacts:
+                try:
+                    perm_path = mlflow.artifacts.download_artifacts(
+                        run_id=mv.run_id,
+                        artifact_path="evaluation/permutation_importances.json",
+                    )
+                    perm_imp = json.loads(Path(perm_path).read_text(encoding="utf-8"))
+                except Exception:
+                    perm_imp = {}
+            if "evaluation/evaluation_summary.json" in eval_artifacts:
+                try:
+                    eval_path = mlflow.artifacts.download_artifacts(
+                        run_id=mv.run_id, artifact_path="evaluation/evaluation_summary.json"
+                    )
+                    eval_summary = json.loads(Path(eval_path).read_text(encoding="utf-8"))
+                except Exception:
+                    eval_summary = {}
 
             with self.lock:
                 self.model = loaded_model
@@ -327,8 +411,16 @@ class ServingState:
                 self.run_id = mv.run_id
                 self.metrics = {k: float(v) for k, v in run.data.metrics.items()}
                 self.feature_importances = importances
+                self.feature_set_version = feat_ver
+                self.n_features = n_feat
+                self.permutation_importances = perm_imp or dict(importances)
+                self.evaluation_summary = eval_summary
                 self.loaded_at = datetime.now(UTC).isoformat()
-            self.get_osm_index(refresh=True)
+            threading.Thread(
+                target=self.get_osm_index,
+                kwargs={"refresh": True},
+                daemon=True,
+            ).start()
 
             logger.info(
                 "Loaded model %s@%s (v%s, run_id=%s)",

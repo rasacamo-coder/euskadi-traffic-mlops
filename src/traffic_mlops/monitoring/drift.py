@@ -42,6 +42,9 @@ MONITORED_COLUMNS = [
     "temp_c",
     "precip_mm",
     "wind_gust_kmh",
+    "osm_highway",
+    "osm_lanes",
+    "osm_maxspeed",
 ]
 
 
@@ -183,6 +186,10 @@ def _compute_prediction_drift(
                         FROM monitoring.prediction_logs
                         WHERE predicted_at >= :since_ts
                           AND predicted_class IS NOT NULL
+                          AND COALESCE(incidence_type, '') NOT IN (
+                              'Puertos de montaña',
+                              'Vialidad invernal tramos'
+                          )
                         """
                     ),
                     {"since_ts": since_ts},

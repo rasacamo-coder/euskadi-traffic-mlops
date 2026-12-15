@@ -50,6 +50,8 @@ def format_alert_message(record: dict[str, Any], frontend_url: str) -> str:
         conf = record.get("confidence_pct")
         conf_txt = f" ({conf:.0f}%)" if conf is not None else ""
         lines.append(f"Severidad estimada: {record['predicted_severity']}{conf_txt}")
+    if record.get("xai_top_factor"):
+        lines.append(f"Factor clave (XAI): {record['xai_top_factor']}")
     if record.get("datex2_summary"):
         lines.append(f"Detalle oficial: {record['datex2_summary']}")
     if record.get("osm_summary"):

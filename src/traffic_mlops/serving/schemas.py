@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -42,11 +44,11 @@ class TrafficIncidenceInput(BaseModel):
     pk_start: float | None = Field(default=None, description="Punto kilométrico inicial")
     pk_end: float | None = Field(default=None, description="Punto kilométrico final")
     start_date: str | None = Field(default=None, description="Fecha/hora ISO opcional")
-    hour: int | None = Field(default=12, ge=0, le=23, description="Hora del día (0-23)")
+    hour: int | None = Field(default=None, ge=0, le=23, description="Hora del día (0-23)")
     day_of_week: int | None = Field(
-        default=2, ge=0, le=6, description="Día de semana (0=Lun..6=Dom)"
+        default=None, ge=0, le=6, description="Día de semana (0=Lun..6=Dom)"
     )
-    month: int | None = Field(default=6, ge=1, le=12, description="Mes (1-12)")
+    month: int | None = Field(default=None, ge=1, le=12, description="Mes (1-12)")
     request_source: str = Field(
         default="api", description="Origen de la petición (api, streamlit, batch)"
     )
@@ -91,10 +93,11 @@ class PredictionResponse(BaseModel):
     model_version: str
     latency_ms: float
     explanation: list[ExplanationFactor] = Field(default_factory=list)
+    context_applied: dict[str, Any] = Field(default_factory=dict)
 
 
 class BatchPredictionRequest(BaseModel):
-    incidences: list[TrafficIncidenceInput] = Field(..., min_length=1, max_length=500)
+    incidences: list[TrafficIncidenceInput] = Field(..., min_length=1, max_length=2000)
 
 
 class BatchPredictionResponse(BaseModel):
@@ -120,3 +123,7 @@ class ModelInfoResponse(BaseModel):
     metrics: dict[str, float]
     loaded_at: str | None
     feature_importances: dict[str, float] = Field(default_factory=dict)
+    feature_set_version: str | None = None
+    n_features: int | None = None
+    permutation_importances: dict[str, float] = Field(default_factory=dict)
+    evaluation_summary: dict[str, Any] = Field(default_factory=dict)

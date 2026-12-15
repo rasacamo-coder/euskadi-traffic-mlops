@@ -178,7 +178,7 @@ class TrafficDataLoader:
         self,
         days: int = 14,
         end_date: date | None = None,
-        max_pages_per_day: int | None = 15,
+        max_pages_per_day: int | None = 35,
         workers: int = 4,
         skip_existing_days: bool = False,
     ) -> list[dict[str, Any]]:

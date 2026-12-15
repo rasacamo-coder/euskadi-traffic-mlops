@@ -62,13 +62,32 @@ app.add_middleware(
 
 
 def _clean_nan(value: Any) -> Any:
-    if isinstance(value, float) and np.isnan(value):
+    if isinstance(value, (np.floating, float)) and np.isnan(value):
         return None
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
     return value
+
+
+def _resolve_effective_hour(row: dict[str, Any]) -> int:
+    """Resolve effective UTC hour from explicit field or ISO start_date before DB lookup."""
+    if row.get("hour") is not None:
+        return int(row["hour"])
+    raw_start = row.get("start_date")
+    if raw_start:
+        ts = pd.to_datetime(raw_start, errors="coerce", utc=True)
+        if not pd.isna(ts):
+            return int(ts.hour)
+    return 12
 
 
 def _enrich_weather_rows(items: list[TrafficIncidenceInput]) -> list[dict[str, Any]]:
     rows = [item.model_dump() for item in items]
+    for row in rows:
+        row["_weather_source"] = "manual" if row.get("temp_c") is not None else "imputed"
+
     needs_weather = any(
         r.get("enrich_from_feature_store", True) and r.get("temp_c") is None for r in rows
     )
@@ -84,13 +103,17 @@ def _enrich_weather_rows(items: list[TrafficIncidenceInput]) -> list[dict[str, A
                 if not row.get("enrich_from_feature_store", True) or row.get("temp_c") is not None:
                     continue
                 prov = str(row.get("province") or "BIZKAIA")
-                hour = int(row.get("hour") if row.get("hour") is not None else 12)
+                hour = _resolve_effective_hour(row)
                 key = (prov, hour)
                 if key not in cache:
                     cache[key] = loader.lookup_online_weather(prov, hour)
+                matched = False
                 for k, v in cache[key].items():
                     if row.get(k) is None:
                         row[k] = v
+                        matched = True
+                if matched:
+                    row["_weather_source"] = "feature_store"
         except Exception as exc:
             logger.debug("Online weather lookup skipped: %s", exc)
 
@@ -141,7 +164,8 @@ def _run_inference(items: list[TrafficIncidenceInput]) -> tuple[list[PredictionR
         model_version = serving_state.model_version or "unknown"
 
     t0 = time.perf_counter()
-    raw_df = pd.DataFrame(_enrich_weather_rows(items))
+    enriched_rows = _enrich_weather_rows(items)
+    raw_df = pd.DataFrame(enriched_rows)
     features_df = extract_features(raw_df)
 
     preds, probas_list, confidences = predict_dataframe(active_model, features_df)
@@ -169,6 +193,24 @@ def _run_inference(items: list[TrafficIncidenceInput]) -> tuple[list[PredictionR
 
     for idx, item in enumerate(items):
         feat_row = features_df.iloc[idx]
+        weather_src = str(enriched_rows[idx].get("_weather_source") or "imputed")
+        context_applied = {
+            "hour": int(feat_row["hour"]),
+            "time_slot": str(feat_row["time_slot"]),
+            "temp_c": _clean_nan(float(feat_row["temp_c"])),
+            "precip_mm": _clean_nan(float(feat_row["precip_mm"])),
+            "wind_gust_kmh": _clean_nan(float(feat_row["wind_gust_kmh"])),
+            "weather_source": weather_src,
+            "osm_highway": (
+                None
+                if str(feat_row["osm_highway"]) == "DESCONOCIDO"
+                else str(feat_row["osm_highway"])
+            ),
+            "osm_lanes": _clean_nan(float(feat_row["osm_lanes"])),
+            "osm_maxspeed": _clean_nan(float(feat_row["osm_maxspeed"])),
+            "osm_is_tunnel": _clean_nan(float(feat_row["osm_is_tunnel"])),
+            "osm_is_bridge": _clean_nan(float(feat_row["osm_is_bridge"])),
+        }
         responses.append(
             PredictionResponse(
                 predicted_severity=preds[idx],
@@ -178,6 +220,7 @@ def _run_inference(items: list[TrafficIncidenceInput]) -> tuple[list[PredictionR
                 model_version=model_version,
                 latency_ms=per_item_ms,
                 explanation=explanations[idx],
+                context_applied=context_applied,
             )
         )
         log_rows.append(
@@ -236,6 +279,10 @@ def model_info() -> ModelInfoResponse:
             metrics=dict(serving_state.metrics),
             loaded_at=serving_state.loaded_at,
             feature_importances=dict(serving_state.feature_importances),
+            feature_set_version=serving_state.feature_set_version,
+            n_features=serving_state.n_features,
+            permutation_importances=dict(serving_state.permutation_importances),
+            evaluation_summary=dict(serving_state.evaluation_summary),
         )
 
 

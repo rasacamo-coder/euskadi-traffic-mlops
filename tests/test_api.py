@@ -166,3 +166,64 @@ def test_vision_api_config_and_graceful_fallback(monkeypatch) -> None:
     ok, payload = call_vision_api("/health", timeout=2)
     assert ok is False
     assert "vision-api offline" in str(payload)
+
+
+def test_predict_resolves_hour_from_start_date_and_accepts_large_batch(monkeypatch) -> None:
+    serving_state.model = _train_dummy_pipeline()
+    serving_state.model_version = "15"
+    serving_state.run_id = "test-run-hour"
+    serving_state.metrics = {"f1_macro": 0.61}
+    serving_state.loaded_at = "2026-12-15T07:00:00+00:00"
+
+    queried_hours: list[int] = []
+    monkeypatch.setattr(serving_state, "log_predictions", lambda _rows: None)
+
+    class _HourSpyLoader:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def lookup_online_weather(self, province: str, hour: int) -> dict[str, float]:
+            queried_hours.append(hour)
+            return {
+                "temp_c": 6.5,
+                "precip_mm": 2.0,
+                "precip_3h_mm": 5.0,
+                "wind_gust_kmh": 38.0,
+            }
+
+    monkeypatch.setattr("traffic_mlops.serving.app.TrafficDataLoader", _HourSpyLoader)
+
+    client = TestClient(app)
+    resp = client.post(
+        "/predict",
+        json={
+            "incidence_type": "Accidente",
+            "cause": "Alcance",
+            "province": "BIZKAIA",
+            "road": "A-8",
+            "latitude": 43.26,
+            "longitude": -2.93,
+            "start_date": "2026-12-15T07:15:00",
+            "enrich_from_feature_store": True,
+        },
+    )
+    assert resp.status_code == 200
+    assert queried_hours == [7]
+    body = resp.json()
+    assert body["context_applied"]["hour"] == 7
+    assert body["context_applied"]["weather_source"] == "feature_store"
+    assert body["context_applied"]["temp_c"] == 6.5
+
+    # Verify /predict/batch accepts > 500 items without validation failure
+    item_no_enrich = {
+        "incidence_type": "Accidente",
+        "cause": "Alcance",
+        "province": "BIZKAIA",
+        "road": "A-8",
+        "start_date": "2026-12-15T07:15:00",
+        "enrich_from_feature_store": False,
+        "include_explanation": False,
+    }
+    big_batch = client.post("/predict/batch", json={"incidences": [item_no_enrich] * 520})
+    assert big_batch.status_code == 200
+    assert big_batch.json()["count"] == 520

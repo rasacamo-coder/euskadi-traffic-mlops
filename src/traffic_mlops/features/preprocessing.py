@@ -270,31 +270,27 @@ def extract_features(df: pd.DataFrame) -> pd.DataFrame:
     out["segment_length_km"] = (out["pk_end"] - out["pk_start"]).abs().fillna(0.0)
 
     # Temporal features from start_date or explicit columns
+    fallback_hour = pd.to_numeric(
+        df.get("hour", pd.Series(12, index=df.index)), errors="coerce"
+    ).fillna(12)
+    fallback_dow = pd.to_numeric(
+        df.get("day_of_week", pd.Series(2, index=df.index)), errors="coerce"
+    ).fillna(2)
+    fallback_month = pd.to_numeric(
+        df.get("month", pd.Series(6, index=df.index)), errors="coerce"
+    ).fillna(6)
+
     if "start_date" in df.columns and df["start_date"].notna().any():
         ts = pd.to_datetime(df["start_date"], errors="coerce", utc=True)
-        hour = ts.dt.hour.fillna(df["hour"] if "hour" in df.columns else 12).astype(int)
-        dow = ts.dt.dayofweek.fillna(
-            df["day_of_week"] if "day_of_week" in df.columns else 2
-        ).astype(int)
-        month = ts.dt.month.fillna(df["month"] if "month" in df.columns else 6).astype(int)
+        hour = ts.dt.hour.fillna(fallback_hour).astype(int)
+        dow = ts.dt.dayofweek.fillna(fallback_dow).astype(int)
+        month = ts.dt.month.fillna(fallback_month).astype(int)
         doy_fallback = pd.Series(month.astype(float) * 30.4, index=df.index)
         day_of_year = ts.dt.dayofyear.astype(float).fillna(doy_fallback)
     else:
-        hour = (
-            pd.to_numeric(df.get("hour", pd.Series(12, index=df.index)), errors="coerce")
-            .fillna(12)
-            .astype(int)
-        )
-        dow = (
-            pd.to_numeric(df.get("day_of_week", pd.Series(2, index=df.index)), errors="coerce")
-            .fillna(2)
-            .astype(int)
-        )
-        month = (
-            pd.to_numeric(df.get("month", pd.Series(6, index=df.index)), errors="coerce")
-            .fillna(6)
-            .astype(int)
-        )
+        hour = fallback_hour.astype(int)
+        dow = fallback_dow.astype(int)
+        month = fallback_month.astype(int)
         day_of_year = pd.Series(month.astype(float) * 30.4, index=df.index)
 
     out["hour"] = hour.clip(0, 23)

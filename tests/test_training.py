@@ -133,3 +133,23 @@ def test_train_and_register_offline_trains_all_candidates() -> None:
     assert 0.0 <= outcome["best_metrics"]["f1_macro"] <= 1.0
     assert "cv_f1_macro_mean" in outcome["best_metrics"]
     assert outcome["train_date_range"][0] is not None
+    assert outcome["feature_set_version"] == "v1_base"
+
+
+def test_train_and_register_detects_v3_weather_osm_schema() -> None:
+    df = _make_synthetic_dataset(n=120)
+    df["temp_c"] = 12.5
+    df["precip_mm"] = 1.2
+    df["precip_3h_mm"] = 3.0
+    df["wind_gust_kmh"] = 28.0
+    df["osm_highway"] = "motorway"
+    df["osm_lanes"] = 3.0
+    df["osm_maxspeed"] = 120.0
+    df["osm_is_tunnel"] = 0.0
+    df["osm_is_bridge"] = 0.0
+    df["osm_is_link"] = 0.0
+
+    outcome = train_and_register(df, use_mlflow=False, allow_schema_upgrade=True)
+    assert outcome["feature_set_version"] == "v3_weather_osm"
+    assert outcome["coverage_metrics"]["weather_coverage_pct"] == 100.0
+    assert outcome["coverage_metrics"]["osm_coverage_pct"] == 100.0

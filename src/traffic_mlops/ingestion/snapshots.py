@@ -288,8 +288,10 @@ class SnapshotCaptureService:
                         "province": normalize_province(item.get("province")),
                         "road": normalize_road(item.get("road")),
                         "city_town": item.get("cityTown"),
+                        "direction": item.get("direction") or "DESCONOCIDO",
                         "cause": item.get("cause"),
                         "incidence_start": _parse_start_ts(item.get("startDate")),
+                        "raw_start_date": item.get("startDate"),
                         "lat": float(lat),
                         "lon": float(lon),
                     }
@@ -424,6 +426,32 @@ class SnapshotCaptureService:
                         "city_town": item.get("city_town"),
                         "cause": item.get("cause"),
                     }
+                    try:
+                        api_base = self.settings.api_base_url.rstrip("/")
+                        pred_payload = {
+                            "incidence_type": item["incidence_type"],
+                            "cause": str(item.get("cause") or "Desconocida"),
+                            "province": item["province"],
+                            "road": item["road"],
+                            "city_town": item.get("city_town"),
+                            "direction": str(item.get("direction") or "DESCONOCIDO"),
+                            "latitude": item["lat"],
+                            "longitude": item["lon"],
+                            "start_date": item.get("raw_start_date"),
+                            "request_source": "snapshot_alert",
+                            "include_explanation": True,
+                        }
+                        p_resp = requests.post(f"{api_base}/predict", json=pred_payload, timeout=5)
+                        if p_resp.ok:
+                            p_data = p_resp.json()
+                            alert_ctx["predicted_severity"] = p_data.get("predicted_severity")
+                            alert_ctx["confidence_pct"] = float(p_data.get("confidence", 0.0)) * 100
+                            expl = p_data.get("explanation") or []
+                            if expl:
+                                f0 = expl[0]
+                                alert_ctx["xai_top_factor"] = f"{f0['feature']}: {f0['value']}"
+                    except Exception as exc:
+                        logger.debug("Snapshot alert FastAPI scoring skipped: %s", exc)
                     if datex2_records:
                         from traffic_mlops.ingestion.datex2_client import (
                             format_datex2_summary_es,

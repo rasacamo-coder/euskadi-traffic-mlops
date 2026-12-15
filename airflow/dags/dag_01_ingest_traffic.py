@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
             ),
         ),
         "max_pages_per_day": Param(
-            15,
+            35,
             type="integer",
             minimum=1,
             maximum=50,
@@ -63,7 +63,7 @@ def ingest_traffic_euskadi_dag() -> None:
 
         params = context["params"]
         backfill_days = int(params.get("backfill_days", 1))
-        max_pages = int(params.get("max_pages_per_day", 15))
+        max_pages = int(params.get("max_pages_per_day", 35))
         workers = int(params.get("workers", 4))
         skip_existing = bool(params.get("skip_existing_days", False))
         ds = context.get("ds")
