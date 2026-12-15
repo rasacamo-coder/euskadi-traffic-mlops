@@ -1,4 +1,4 @@
-"""View 1: Bento Control Center (Symmetric Map + XAI + Full-width CCTV t0/Live + Queue)."""
+"""View 1: Task-first Control Center centered on verifying accidents on CCTV cameras."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import html
 from typing import Any
 
 import pandas as pd
-import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
@@ -30,7 +29,7 @@ from traffic_mlops.frontend.styles import (
     apply_clean_plotly_layout,
     context_applied_html,
     explanation_tornado_html,
-    kpi_card_html,
+    img_data_uri_html,
     probability_bars_html,
     severity_badge_html,
 )
@@ -40,17 +39,9 @@ from traffic_mlops.ingestion.datex2_client import (
 )
 from traffic_mlops.ingestion.osm_loader import format_osm_summary_es
 
-SCOPE_OPTIONS = [
-    "Imprevistos (Accidente / Seguridad / Clima)",
-    "Incluir obras planificadas",
-    "Todo (incluye boletines rutinarios)",
-]
-FOCUS_OPTIONS = [
-    "Todas",
-    "Solo avisos nuevos (sin nivel oficial)",
-    "Solo MEDIA y ALTA",
-    "Solo etiquetadas",
-]
+SCOPE_CHOICES = ["Imprevistos", "Accidentes", "Con cámara", "Con obras"]
+PROV_CHOICES = ["Todas", "BIZKAIA", "GIPUZKOA", "ARABA"]
+PROV_LABELS = {"Todas": "Euskadi", "BIZKAIA": "Bizkaia", "GIPUZKOA": "Gipuzkoa", "ARABA": "Araba"}
 
 
 def _extract_clicked_token(event: Any) -> str | None:
@@ -89,46 +80,43 @@ def _extract_selected_row_idx(table_event: Any) -> int | None:
     return None
 
 
-def _clarity_cue(confidence_pct: float) -> str:
-    if confidence_pct >= 75.0:
-        return "Alta certeza"
-    if confidence_pct >= 55.0:
-        return "Caso intermedio"
-    return "Caso ambiguo"
-
-
-def _pick_default_inc_key(geo: pd.DataFrame) -> str:
-    road_non_routine = geo[~geo["Tipo"].isin(ROUTINE_OOD_TYPES)]
-    pool = road_non_routine if not road_non_routine.empty else geo
-    med_alta = pool[pool["Prediccion"].isin(["MEDIA", "ALTA"])]
-    if not med_alta.empty:
-        return str(med_alta.iloc[0]["inc_key"])
-    return str(pool.iloc[0]["inc_key"])
-
-
 def _format_madrid_ts(raw_ts: Any) -> str:
     if raw_ts is None:
         return "-"
     ts = pd.to_datetime(raw_ts, errors="coerce", utc=True)
     if pd.isna(ts):
         return str(raw_ts)[:16].replace("T", " ")
-    return ts.tz_convert("Europe/Madrid").strftime("%Y-%m-%d %H:%M")
+    return ts.tz_convert("Europe/Madrid").strftime("%d/%m %H:%M")
 
 
-def _build_map_figure(
+def _select_label(row: pd.Series) -> str:
+    if bool(row.get("has_t0")):
+        veh = int(row.get("t0_vehicles") or 0)
+        tag = f"[Foto t0 · {veh} veh]" if veh > 0 else "[Foto t0]"
+    elif bool(row.get("has_camera")):
+        dist = row.get("t0_dist_km")
+        tag = f"[Cámara {dist} km]" if dist is not None else "[Con cámara]"
+    else:
+        tag = "[Sin cámara]"
+    pred = str(row.get("Prediccion") or "-")
+    conf = float(row.get("Confianza (%)") or 0.0)
+    conf_str = f" {conf:.0f}%" if pred != "RUTINARIO" else ""
+    return f"{tag} {row['Tipo']} · {row['Carretera']} ({row['Provincia']}) — {pred}{conf_str}"
+
+
+def _build_focused_map(
     geo: pd.DataFrame,
     cams_df: pd.DataFrame,
-    show_cameras: bool,
-    selected_inc_key: str | None = None,
+    sel_row: pd.Series | None,
+    focus_selected: bool,
 ) -> go.Figure:
     fig = go.Figure()
 
-    if show_cameras and not cams_df.empty:
+    if not cams_df.empty:
         cam_custom = [f"cam:{cid}" for cid in cams_df["camera_id"].tolist()]
         cam_hover = [
             f"<b>Cámara CCTV: {r['camera_name']}</b><br>"
-            f"Vía: {r['road']} · Provincia: {r['province']}<br>"
-            f"Clic para analizar con YOLOv8n"
+            f"Vía: {r['road']} · {r['province']}<br>Clic para ver directo"
             for _, r in cams_df.iterrows()
         ]
         fig.add_trace(
@@ -136,23 +124,24 @@ def _build_map_figure(
                 lat=cams_df["latitude"],
                 lon=cams_df["longitude"],
                 mode="markers",
-                name=f"Cámaras CCTV ({len(cams_df)})",
-                marker={"size": 7, "color": "#0284c7", "opacity": 0.45},
+                name=f"Cámaras ({len(cams_df)})",
+                marker={"size": 8, "color": "#0284c7", "opacity": 0.55},
                 customdata=cam_custom,
                 hovertext=cam_hover,
                 hoverinfo="text",
             )
         )
 
-    if selected_inc_key and not geo.empty:
-        sel_pt = geo[geo["inc_key"] == selected_inc_key]
+    sel_key = str(sel_row["inc_key"]) if sel_row is not None else None
+    if sel_key and not geo.empty:
+        sel_pt = geo[geo["inc_key"] == sel_key]
         if not sel_pt.empty:
             fig.add_trace(
                 go.Scattermap(
                     lat=sel_pt["lat"],
                     lon=sel_pt["lon"],
                     mode="markers",
-                    marker={"size": 25, "color": "rgba(37, 99, 235, 0.28)"},
+                    marker={"size": 26, "color": "rgba(37, 99, 235, 0.30)"},
                     hoverinfo="skip",
                     showlegend=False,
                 )
@@ -164,28 +153,21 @@ def _build_map_figure(
                 lat=geo["lat"],
                 lon=geo["lon"],
                 mode="markers",
-                marker={"size": 17, "color": "#ffffff", "opacity": 0.92},
+                marker={"size": 16, "color": "#ffffff", "opacity": 0.92},
                 hoverinfo="skip",
                 showlegend=False,
             )
         )
 
-    trace_defs = [
-        ("RUTINARIO", "Boletín rutinario"),
-        ("BAJA", "Incidencia BAJA"),
-        ("MEDIA", "Incidencia MEDIA"),
-        ("ALTA", "Incidencia ALTA"),
-    ]
-    for sev, trace_name in trace_defs:
+    for sev in ("BAJA", "MEDIA", "ALTA", "RUTINARIO"):
         sub = geo[geo["Prediccion"] == sev]
         if sub.empty:
             continue
         custom = [f"inc:{k}" for k in sub["inc_key"].tolist()]
         hover = [
-            f"<b>{r['Carretera']} ({r['Provincia']})</b><br>"
-            f"Tipo: {r['Tipo']} · Causa: {r['Causa']}<br>"
-            f"Oficial: {r['Nivel oficial']} | Modelo: {r['Prediccion']} "
-            f"({r['Confianza (%)']:.1f}%)"
+            f"<b>{r['Tipo']} · {r['Carretera']} ({r['Provincia']})</b><br>"
+            f"Causa: {r['Causa']}<br>{r['Evidencia CCTV']}<br>"
+            f"Modelo: {r['Prediccion']} ({r['Confianza (%)']:.0f}%)"
             for _, r in sub.iterrows()
         ]
         fig.add_trace(
@@ -193,22 +175,33 @@ def _build_map_figure(
                 lat=sub["lat"],
                 lon=sub["lon"],
                 mode="markers",
-                name=trace_name,
-                marker={"size": 12 if sev != "RUTINARIO" else 9, "color": SEVERITY_COLORS[sev]},
+                name=sev if sev != "RUTINARIO" else "Rutinario",
+                marker={"size": 11, "color": SEVERITY_COLORS[sev]},
                 customdata=custom,
                 hovertext=hover,
                 hoverinfo="text",
             )
         )
 
+    center_lat, center_lon, zoom_lvl = 43.06, -2.62, 7.9
+    if (
+        focus_selected
+        and sel_row is not None
+        and pd.notna(sel_row.get("lat"))
+        and pd.notna(sel_row.get("lon"))
+    ):
+        center_lat = float(sel_row["lat"])
+        center_lon = float(sel_row["lon"])
+        zoom_lvl = 11.8
+
     fig.update_layout(
         map={
             "style": "carto-positron",
-            "center": {"lat": 43.06, "lon": -2.62},
-            "zoom": 8.05,
+            "center": {"lat": center_lat, "lon": center_lon},
+            "zoom": zoom_lvl,
         }
     )
-    apply_clean_plotly_layout(fig, height=485, legend_below=True)
+    apply_clean_plotly_layout(fig, height=255, legend_below=True)
     return fig
 
 
@@ -221,239 +214,297 @@ def _query_live_camera(
         return fetch_camera_analysis_by_id(str(override_cam_id))
     lat, lon = row.get("lat"), row.get("lon")
     if lat is None or lon is None or pd.isna(lat) or pd.isna(lon):
-        return True, {"found": False, "reason": "Sin coordenadas GPS en esta incidencia."}
+        return True, {"found": False, "reason": "Este aviso no incluye coordenadas GPS."}
     return fetch_nearest_camera_analysis(float(lat), float(lon), max_km=float(radius_km))
 
 
-def _camera_header_html(
-    title: str,
-    subtitle: str,
-    traffic_lbl: str,
-    light_lbl: str,
-    vis_lbl: str,
-) -> str:
-    return (
-        '<div class="section-card" style="padding:0.72rem 0.9rem;margin-bottom:0.55rem;">'
-        f'<div style="font-weight:700;color:#0f172a;font-size:0.9rem;">{html.escape(title)}</div>'
-        f'<div style="color:#475569;font-size:0.79rem;margin-top:0.15rem;">{subtitle}</div>'
-        '<div style="color:#0f172a;font-size:0.8rem;margin-top:0.35rem;">'
-        f"Tráfico visual: <strong>{html.escape(traffic_lbl or '-')}</strong> "
-        f"&nbsp;|&nbsp; Luz: {html.escape(light_lbl or '-')} "
-        f"&nbsp;|&nbsp; Visibilidad: {html.escape(vis_lbl or '-')}"
-        "</div></div>"
-    )
-
-
-def _render_cctv_station(row: pd.Series) -> None:
-    """Render full-width CCTV & YOLOv8n Bento row (eliminating sidebar/map whitespace)."""
+def _render_evidence_panel(row: pd.Series) -> None:
+    """Right protagonist column: Visual verdict + side-by-side t0/live CCTV photos at eye level."""
     with st.container(border=True):
-        h_left, h_rad, h_ref, h_back = st.columns(
-            [2.2, 1.0, 0.75, 1.05], vertical_alignment="bottom"
+        h_title, h_rad, h_ref, h_back = st.columns(
+            [2.05, 0.88, 0.78, 0.92],
+            vertical_alignment="bottom",
         )
-        h_left.markdown(
-            '<div class="bento-head">Estación visual CCTV y verificación YOLOv8n</div>',
+        h_title.markdown(
+            '<div class="bento-head">Evidencia visual en cámara: ¿se captó afectación?</div>',
             unsafe_allow_html=True,
         )
         radius_km = h_rad.selectbox(
             "Radio CCTV",
-            [2.0, 3.0, 5.0, 10.0],
-            index=1,
-            format_func=lambda v: f"Radio {v:.0f} km",
+            [3.0, 5.0, 10.0],
+            index=0,
+            format_func=lambda v: f"{v:.0f} km",
             label_visibility="collapsed",
         )
-        if h_ref.button("Refrescar foto", width="stretch"):
+        if h_ref.button("Refrescar", width="stretch"):
             fetch_nearest_camera_analysis.clear()
             fetch_camera_analysis_by_id.clear()
-            load_incidence_snapshot.clear()
+            st.rerun()
 
         override_cam_id = st.session_state.get("selected_cam_override")
         if override_cam_id:
-            if h_back.button("Volver a incidencia", width="stretch"):
+            if h_back.button("Volver al aviso", width="stretch"):
                 st.session_state["selected_cam_override"] = None
                 st.rerun()
         else:
             h_back.markdown(
-                '<div style="font-size:0.75rem;color:#64748b;text-align:right;'
-                'padding-bottom:0.45rem;">Evidencia t0 + directo</div>',
+                '<div style="font-size:0.74rem;color:#64748b;text-align:right;'
+                'padding-bottom:0.42rem;">YOLOv8n + MinIO</div>',
                 unsafe_allow_html=True,
             )
 
         inc_id = str(row.get("incidence_id") or "")
         snapshot = None if override_cam_id else load_incidence_snapshot(inc_id)
 
+        with st.spinner("Consultando cámara CCTV y análisis YOLOv8n..."):
+            ok_cam, cam_data = _query_live_camera(row, override_cam_id, float(radius_km))
+
+        live_found = bool(ok_cam and isinstance(cam_data, dict) and cam_data.get("found"))
+        live_yolo = (cam_data.get("yolo") or {}) if live_found else {}
+        live_labels = (cam_data.get("labels") or {}) if live_found else {}
+
+        # Verdict Banner
+        if snapshot:
+            cam_lbl = html.escape(
+                str(snapshot.get("camera_name") or snapshot.get("camera_id") or "CCTV")
+            )
+            dist_lbl = snapshot.get("distance_km")
+            t0_veh = int(snapshot.get("vehicle_count") or 0)
+            t0_ts = _format_madrid_ts(snapshot.get("captured_at"))
+            live_veh_txt = (
+                f"{int(live_yolo.get('vehicle_count') or 0)} vehículos ahora"
+                if live_found
+                else "cámara sin directo ahora"
+            )
+            st.markdown(
+                f"""
+                <div class="verdict-banner-ok">
+                  <strong>CÁMARA LOCALIZADA CON FOTO INICIAL (t0):</strong> {cam_lbl}
+                  (a <strong>{dist_lbl} km</strong> del aviso) ·
+                  Captura t0 ({html.escape(t0_ts)}): <strong>{t0_veh} vehículos</strong> →
+                  Estado actual: <strong>{html.escape(live_veh_txt)}</strong>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        elif live_found:
+            cam_lbl = html.escape(
+                str(cam_data.get("camera_name") or cam_data.get("camera_id") or "CCTV")
+            )
+            dist_txt = (
+                "Cámara seleccionada directamente en el mapa"
+                if override_cam_id
+                else f"a <strong>{cam_data.get('distance_km')} km</strong> del suceso"
+            )
+            live_veh = int(live_yolo.get("vehicle_count") or 0)
+            st.markdown(
+                f"""
+                <div class="verdict-banner-ok">
+                  <strong>CÁMARA ACTIVA CERCANA EN DIRECTO:</strong> {cam_lbl} ({dist_txt}) ·
+                  Detección actual YOLOv8n: <strong>{live_veh} vehículos</strong>
+                  ({html.escape(str(live_labels.get("trafico") or "-"))})
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        else:
+            reason = (
+                cam_data.get("reason") if isinstance(cam_data, dict) else None
+            ) or f"No hay cámara pública operativa con imagen real a menos de {radius_km:.0f} km."
+            st.markdown(
+                f"""
+                <div class="verdict-banner-none">
+                  <strong>SIN COBERTURA DE CÁMARA EN ESTE PUNTO:</strong>
+                  {html.escape(str(reason))} Amplía el radio arriba (5 / 10 km) o selecciona una de
+                  las tarjetas con foto de la tira superior.
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+        # Photos & Telemetry
         if snapshot:
             mode = st.segmented_control(
-                "Modo visual CCTV",
+                "Modo de vista CCTV",
                 [
-                    "Comparativa: Inicio (t0) vs Ahora",
-                    "Captura inicial (t0) · Original vs YOLO",
-                    "Cámara en directo · Original vs YOLO",
+                    "Comparativa (t0 vs Ahora)",
+                    "Inicio t0 (Original vs YOLO)",
+                    "Directo (Original vs YOLO)",
                 ],
-                default="Comparativa: Inicio (t0) vs Ahora",
+                default="Comparativa (t0 vs Ahora)",
                 selection_mode="single",
                 required=True,
-                key=f"cctv_mode_{inc_id}",
+                key=f"cctv_view_{inc_id}",
                 label_visibility="collapsed",
             )
-            mode = mode or "Comparativa: Inicio (t0) vs Ahora"
+            mode = mode or "Comparativa (t0 vs Ahora)"
 
-            if mode == "Comparativa: Inicio (t0) vs Ahora":
-                with st.spinner("Sincronizando captura inicial (t0) y cámara en directo..."):
-                    ok_cam, cam_data = _query_live_camera(row, None, float(radius_km))
-
-                c_meta, c_t0, c_live = st.columns([0.85, 1.25, 1.25], gap="medium")
-                with c_meta:
-                    ts_txt = _format_madrid_ts(snapshot.get("captured_at"))
-                    cam_name = str(snapshot.get("camera_name") or snapshot.get("camera_id") or "-")
-                    dist_t0 = snapshot.get("distance_km")
-                    st.markdown(
-                        _camera_header_html(
-                            cam_name,
-                            (
-                                f"{html.escape(str(snapshot.get('road') or '-'))} · "
-                                f"a <strong>{dist_t0} km</strong><br>"
-                                f"Inicio t0: <strong>{html.escape(ts_txt)} (local)</strong>"
-                            ),
-                            str(snapshot.get("traffic_label") or "-"),
-                            str(snapshot.get("light_label") or "-"),
-                            str(snapshot.get("visibility_label") or "-"),
-                        ),
-                        unsafe_allow_html=True,
-                    )
-                    m1, m2 = st.columns(2)
-                    m1.metric("Vehículos (t0)", int(snapshot.get("vehicle_count") or 0))
-                    live_cnt = (
-                        int((cam_data.get("yolo") or {}).get("vehicle_count") or 0)
-                        if ok_cam and isinstance(cam_data, dict) and cam_data.get("found")
-                        else "-"
-                    )
-                    m2.metric("Vehículos (Ahora)", live_cnt)
-                    m3, m4 = st.columns(2)
-                    m3.metric("Coches (t0)", int(snapshot.get("cars") or 0))
-                    m4.metric("Pesados (t0)", int(snapshot.get("heavy_vehicles") or 0))
-
-                with c_t0:
+            p_left, p_right = st.columns(2, gap="medium")
+            if mode == "Comparativa (t0 vs Ahora)":
+                t0_bytes = download_s3_image_bytes(
+                    snapshot.get("annotated_s3_uri") or snapshot.get("original_s3_uri")
+                )
+                with p_left:
                     ts_t0 = _format_madrid_ts(snapshot.get("captured_at"))
-                    st.caption(f"Captura inicial t0 archivada en MinIO ({ts_t0})")
-                    t0_yolo = download_s3_image_bytes(snapshot.get("annotated_s3_uri"))
-                    t0_orig = download_s3_image_bytes(snapshot.get("original_s3_uri"))
-                    img_t0 = t0_yolo or t0_orig
-                    if img_t0:
-                        st.image(img_t0, width="stretch")
+                    st.caption(f"Cuando se registró (t0 · {ts_t0})")
+                    if t0_bytes:
+                        st.markdown(
+                            img_data_uri_html(t0_bytes, height_px=265, alt="Captura inicial t0"),
+                            unsafe_allow_html=True,
+                        )
                     else:
                         st.info("Imagen t0 no disponible en MinIO.")
 
-                with c_live:
+                with p_right:
                     st.caption("Estado actual en directo (YOLOv8n)")
-                    if ok_cam and isinstance(cam_data, dict) and cam_data.get("found"):
-                        live_b64 = cam_data.get("annotated_image_b64") or cam_data.get(
-                            "original_image_b64"
-                        )
-                        if live_b64:
-                            st.image(base64.b64decode(live_b64), width="stretch")
-                        else:
-                            st.info("Frame en directo no disponible.")
-                    else:
-                        st.info("Cámara sin imagen en directo en este instante.")
-                return
-
-            if mode == "Captura inicial (t0) · Original vs YOLO":
-                c_meta, c_orig, c_yolo = st.columns([0.85, 1.25, 1.25], gap="medium")
-                with c_meta:
-                    ts_txt = _format_madrid_ts(snapshot.get("captured_at"))
-                    cam_name = str(snapshot.get("camera_name") or snapshot.get("camera_id") or "-")
-                    st.markdown(
-                        _camera_header_html(
-                            cam_name,
-                            (
-                                f"{html.escape(str(snapshot.get('road') or '-'))} · "
-                                f"a <strong>{snapshot.get('distance_km')} km</strong><br>"
-                                f"Captura t0: <strong>{html.escape(ts_txt)} (local)</strong>"
+                    live_b64 = (
+                        cam_data.get("annotated_image_b64") or cam_data.get("original_image_b64")
+                        if live_found
+                        else None
+                    )
+                    if live_b64:
+                        st.markdown(
+                            img_data_uri_html(
+                                base64.b64decode(live_b64), height_px=265, alt="Directo YOLO"
                             ),
-                            str(snapshot.get("traffic_label") or "-"),
-                            str(snapshot.get("light_label") or "-"),
-                            str(snapshot.get("visibility_label") or "-"),
+                            unsafe_allow_html=True,
+                        )
+                    else:
+                        st.info("Imagen en directo no disponible ahora.")
+
+            elif mode == "Inicio t0 (Original vs YOLO)":
+                orig_b = download_s3_image_bytes(snapshot.get("original_s3_uri"))
+                yolo_b = download_s3_image_bytes(snapshot.get("annotated_s3_uri"))
+                with p_left:
+                    st.caption("Captura original sin etiquetas (t0)")
+                    if orig_b:
+                        st.markdown(
+                            img_data_uri_html(orig_b, height_px=265, alt="Original t0"),
+                            unsafe_allow_html=True,
+                        )
+                with p_right:
+                    st.caption("Detecciones YOLOv8n (t0)")
+                    if yolo_b:
+                        st.markdown(
+                            img_data_uri_html(yolo_b, height_px=265, alt="YOLO t0"),
+                            unsafe_allow_html=True,
+                        )
+
+            else:
+                orig_b64 = cam_data.get("original_image_b64") if live_found else None
+                yolo_b64 = cam_data.get("annotated_image_b64") if live_found else None
+                with p_left:
+                    st.caption("Directo cámara original")
+                    if orig_b64:
+                        st.markdown(
+                            img_data_uri_html(
+                                base64.b64decode(orig_b64), height_px=265, alt="Directo"
+                            ),
+                            unsafe_allow_html=True,
+                        )
+                    else:
+                        st.info("Cámara sin imagen en directo ahora.")
+                with p_right:
+                    st.caption("Directo con detecciones YOLOv8n")
+                    if yolo_b64:
+                        st.markdown(
+                            img_data_uri_html(
+                                base64.b64decode(yolo_b64), height_px=265, alt="Directo YOLO"
+                            ),
+                            unsafe_allow_html=True,
+                        )
+
+            t0_v = int(snapshot.get("vehicle_count") or 0)
+            now_v = str(int(live_yolo.get("vehicle_count") or 0)) if live_found else "-"
+            t0_heavy = int(snapshot.get("heavy_vehicles") or 0)
+            now_heavy = str(int(live_yolo.get("heavy_vehicles") or 0)) if live_found else "-"
+            vis_txt = (
+                f"{live_labels.get('luz') or '-'} · {live_labels.get('visibilidad') or '-'}"
+                if live_found
+                else f"{snapshot.get('light_label') or '-'} · "
+                f"{snapshot.get('visibility_label') or '-'}"
+            )
+            st.markdown(
+                f"""
+                <div class="telemetry-grid">
+                  <div class="telemetry-cell">
+                    <div class="telemetry-lbl">Vehículos en t0</div>
+                    <div class="telemetry-val">{t0_v}</div>
+                  </div>
+                  <div class="telemetry-cell">
+                    <div class="telemetry-lbl">Vehículos ahora</div>
+                    <div class="telemetry-val">{html.escape(now_v)}</div>
+                  </div>
+                  <div class="telemetry-cell">
+                    <div class="telemetry-lbl">Pesados (t0 / ahora)</div>
+                    <div class="telemetry-val">{t0_heavy} / {html.escape(now_heavy)}</div>
+                  </div>
+                  <div class="telemetry-cell">
+                    <div class="telemetry-lbl">Condición visual</div>
+                    <div class="telemetry-val" style="font-size:0.78rem;font-family:Inter;">
+                      {html.escape(vis_txt)}
+                    </div>
+                  </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            return
+
+        if live_found:
+            p_left, p_right = st.columns(2, gap="medium")
+            orig_b64 = cam_data.get("original_image_b64")
+            yolo_b64 = cam_data.get("annotated_image_b64")
+            with p_left:
+                st.caption("Captura original CCTV")
+                if orig_b64:
+                    st.markdown(
+                        img_data_uri_html(base64.b64decode(orig_b64), height_px=265, alt="CCTV"),
+                        unsafe_allow_html=True,
+                    )
+            with p_right:
+                roi_txt = " (con enfoque ROI)" if live_yolo.get("roi_assisted") else ""
+                st.caption(f"Detecciones YOLOv8n{roi_txt}")
+                if yolo_b64:
+                    st.markdown(
+                        img_data_uri_html(
+                            base64.b64decode(yolo_b64), height_px=265, alt="CCTV YOLO"
                         ),
                         unsafe_allow_html=True,
                     )
-                    m1, m2, m3 = st.columns(3)
-                    m1.metric("Vehículos", int(snapshot.get("vehicle_count") or 0))
-                    m2.metric("Coches", int(snapshot.get("cars") or 0))
-                    m3.metric("Pesados", int(snapshot.get("heavy_vehicles") or 0))
-                orig_bytes = download_s3_image_bytes(snapshot.get("original_s3_uri"))
-                yolo_bytes = download_s3_image_bytes(snapshot.get("annotated_s3_uri"))
-                with c_orig:
-                    st.caption("Original (t0)")
-                    if orig_bytes:
-                        st.image(orig_bytes, width="stretch")
-                with c_yolo:
-                    st.caption("Detecciones YOLOv8n (t0)")
-                    if yolo_bytes:
-                        st.image(yolo_bytes, width="stretch")
-                return
 
-        # Live camera mode (either no t0 snapshot, direct camera override, or 3rd mode selected)
-        with st.spinner("Consultando cámara CCTV y analizando con YOLOv8n..."):
-            ok_cam, cam_data = _query_live_camera(row, override_cam_id, float(radius_km))
-
-        if not ok_cam or not isinstance(cam_data, dict):
-            st.warning("Servicio de visión YOLO (:8001) no disponible en este instante.")
-            return
-
-        if not cam_data.get("found"):
-            reason = cam_data.get("reason") or (
-                f"Sin cámara pública con imagen activa a menos de {radius_km:.0f} km. "
-                "Amplía el radio arriba o haz clic en cualquier punto azul del mapa."
-            )
-            st.info(reason)
-            return
-
-        labels = cam_data.get("labels") or {}
-        yolo = cam_data.get("yolo") or {}
-        cam_name = str(cam_data.get("camera_name") or cam_data.get("camera_id") or "Cámara CCTV")
-        dist_txt = (
-            "Selección directa en el mapa"
-            if override_cam_id
-            else f"a <strong>{cam_data.get('distance_km')} km</strong> de la incidencia"
-        )
-
-        c_meta, c_orig, c_yolo = st.columns([0.85, 1.25, 1.25], gap="medium")
-        with c_meta:
             st.markdown(
-                _camera_header_html(
-                    cam_name,
-                    (
-                        f"{html.escape(str(cam_data.get('road') or '-'))} · "
-                        f"{html.escape(str(cam_data.get('province') or '-'))} · {dist_txt}"
-                    ),
-                    str(labels.get("trafico") or "-"),
-                    str(labels.get("luz") or "-"),
-                    str(labels.get("visibilidad") or "-"),
-                ),
+                f"""
+                <div class="telemetry-grid">
+                  <div class="telemetry-cell">
+                    <div class="telemetry-lbl">Vehículos ahora</div>
+                    <div class="telemetry-val">{int(live_yolo.get("vehicle_count") or 0)}</div>
+                  </div>
+                  <div class="telemetry-cell">
+                    <div class="telemetry-lbl">Coches</div>
+                    <div class="telemetry-val">{int(live_yolo.get("cars") or 0)}</div>
+                  </div>
+                  <div class="telemetry-cell">
+                    <div class="telemetry-lbl">Pesados</div>
+                    <div class="telemetry-val">{int(live_yolo.get("heavy_vehicles") or 0)}</div>
+                  </div>
+                  <div class="telemetry-cell">
+                    <div class="telemetry-lbl">Condición visual</div>
+                    <div class="telemetry-val" style="font-size:0.78rem;font-family:Inter;">
+                      {html.escape(str(live_labels.get("luz") or "-"))} ·
+                      {html.escape(str(live_labels.get("visibilidad") or "-"))}
+                    </div>
+                  </div>
+                </div>
+                """,
                 unsafe_allow_html=True,
             )
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Vehículos", int(yolo.get("vehicle_count") or 0))
-            m2.metric("Coches", int(yolo.get("cars") or 0))
-            m3.metric("Pesados", int(yolo.get("heavy_vehicles") or 0))
-            if inc_id and not snapshot and not override_cam_id:
-                st.caption("Sin captura inicial t0 archivada en MinIO aún para esta incidencia.")
-
-        orig_b64 = cam_data.get("original_image_b64")
-        yolo_b64 = cam_data.get("annotated_image_b64")
-        with c_orig:
-            st.caption("Captura original CCTV")
-            if orig_b64:
-                st.image(base64.b64decode(orig_b64), width="stretch")
-        with c_yolo:
-            roi_txt = " (enfoque ROI)" if yolo.get("roi_assisted") else ""
-            st.caption(f"Detecciones YOLOv8n{roi_txt}")
-            if yolo_b64:
-                st.image(base64.b64decode(yolo_b64), width="stretch")
+        elif not ok_cam:
+            st.warning("Servicio de visión YOLO (:8001) no disponible en este instante.")
 
 
 def render_live_traffic(model_info: dict[str, Any]) -> None:
-    """Render live Open Data Euskadi Bento Control Center."""
+    """Render Task-first Control Center prioritized around accidents and CCTV evidence."""
     _ = model_info
     df, err = fetch_and_score_live_incidences(max_pages=35)
     if err:
@@ -463,140 +514,233 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
         st.info("Open Data Euskadi no devolvió incidencias activas en este instante.")
         return
 
-    # Row 1: Pixel-aligned filter bar + 4 compact KPIs
-    f1, f2, f3, f4, f5 = st.columns(
-        [0.85, 1.85, 1.45, 0.95, 0.8],
-        vertical_alignment="bottom",
+    # Resolve bridge states BEFORE instantiating any segmented control / selectbox
+    focus_id = st.session_state.pop("focus_incidence_id", None)
+    if focus_id:
+        match_focus = df[df["incidence_id"].astype(str) == str(focus_id)]
+        if not match_focus.empty:
+            f_row = match_focus.iloc[0]
+            st.session_state["pending_inc_selector"] = str(f_row["inc_key"])
+            st.session_state["selected_cam_override"] = None
+            st.session_state["cc_prov"] = "Todas"
+            if f_row["Tipo"] == "Accidente":
+                st.session_state["cc_scope"] = "Imprevistos"
+            elif f_row["Tipo"] not in UNPLANNED_INCIDENCE_TYPES:
+                st.session_state["cc_scope"] = "Con obras"
+
+    if st.session_state.get("cc_scope") not in SCOPE_CHOICES:
+        st.session_state["cc_scope"] = "Imprevistos"
+    if st.session_state.get("cc_prov") not in PROV_CHOICES:
+        st.session_state["cc_prov"] = "Todas"
+
+    active_prov = st.session_state.get("cc_prov", "Todas")
+    prov_pool = df if active_prov == "Todas" else df[df["Provincia"] == active_prov]
+    unplanned_pool = prov_pool[prov_pool["Tipo"].isin(UNPLANNED_INCIDENCE_TYPES)]
+    counts_map = {
+        "Imprevistos": int(len(unplanned_pool)),
+        "Accidentes": int((prov_pool["Tipo"] == "Accidente").sum()),
+        "Con cámara": int(unplanned_pool["has_camera"].sum()),
+        "Con obras": int((~prov_pool["Tipo"].isin(ROUTINE_OOD_TYPES)).sum()),
+    }
+
+    # Row 1: Clean 1-click Filter Bar
+    f_quick, f_prov, f_btn = st.columns([2.35, 1.45, 0.55], vertical_alignment="center")
+    chosen_scope = f_quick.segmented_control(
+        "Filtro operativo",
+        SCOPE_CHOICES,
+        selection_mode="single",
+        required=True,
+        key="cc_scope",
+        format_func=lambda s: f"{s} ({counts_map.get(s, 0)})",
+        label_visibility="collapsed",
+        width="stretch",
     )
-    provs = ["Todas"] + sorted(df["Provincia"].dropna().unique().tolist())
-    sel_prov = f1.selectbox("Provincia", provs)
-    sel_scope = f2.selectbox("Alcance", SCOPE_OPTIONS)
-    sel_focus = f3.selectbox("Foco", FOCUS_OPTIONS)
-    show_cameras = f4.toggle("Cámaras", value=True)
-    if f5.button("Actualizar", width="stretch"):
+    sel_scope = chosen_scope or "Imprevistos"
+
+    chosen_prov = f_prov.segmented_control(
+        "Territorio",
+        PROV_CHOICES,
+        selection_mode="single",
+        required=True,
+        key="cc_prov",
+        format_func=lambda p: PROV_LABELS.get(p, p),
+        label_visibility="collapsed",
+        width="stretch",
+    )
+    sel_prov = chosen_prov or "Todas"
+
+    if f_btn.button("Actualizar", width="stretch"):
         fetch_and_score_live_incidences.clear()
         fetch_active_cameras.clear()
         fetch_nearest_camera_analysis.clear()
         fetch_camera_analysis_by_id.clear()
         fetch_incidence_explanation.clear()
         fetch_live_datex2_records.clear()
-        load_incidence_snapshot.clear()
         st.rerun()
 
     filtered = df.copy()
-    if sel_scope == SCOPE_OPTIONS[0]:
-        filtered = filtered[filtered["Tipo"].isin(UNPLANNED_INCIDENCE_TYPES)]
-    elif sel_scope == SCOPE_OPTIONS[1]:
-        filtered = filtered[~filtered["Tipo"].isin(ROUTINE_OOD_TYPES)]
     if sel_prov != "Todas":
         filtered = filtered[filtered["Provincia"] == sel_prov]
-    if sel_focus == "Solo avisos nuevos (sin nivel oficial)":
-        filtered = filtered[filtered["Oficial"].isna()]
-    elif sel_focus == "Solo MEDIA y ALTA":
-        filtered = filtered[filtered["Prediccion"].isin(["MEDIA", "ALTA"])]
-    elif sel_focus == "Solo etiquetadas":
-        filtered = filtered[filtered["Oficial"].notna()]
+    if sel_scope == "Imprevistos":
+        filtered = filtered[filtered["Tipo"].isin(UNPLANNED_INCIDENCE_TYPES)]
+    elif sel_scope == "Accidentes":
+        filtered = filtered[filtered["Tipo"] == "Accidente"]
+    elif sel_scope == "Con cámara":
+        filtered = filtered[
+            filtered["Tipo"].isin(UNPLANNED_INCIDENCE_TYPES) & filtered["has_camera"]
+        ]
+    else:
+        filtered = filtered[~filtered["Tipo"].isin(ROUTINE_OOD_TYPES)]
     filtered = filtered.reset_index(drop=True)
 
-    cams_df = fetch_active_cameras() if show_cameras else pd.DataFrame()
-    if show_cameras and not cams_df.empty and sel_prov != "Todas":
+    cams_df = fetch_active_cameras()
+    if not cams_df.empty and sel_prov != "Todas":
         cams_df = cams_df[cams_df["province"] == sel_prov].reset_index(drop=True)
 
-    total_n = len(filtered)
-    in_domain = filtered[filtered["Prediccion"] != "RUTINARIO"]
-    unlabeled_n = int(filtered["Oficial"].isna().sum()) if total_n else 0
-    med_alta = (
-        int(in_domain["Prediccion"].isin(["MEDIA", "ALTA"]).sum()) if not in_domain.empty else 0
-    )
-    labeled = in_domain[in_domain["Oficial"].notna()]
-    acc_txt = (
-        f"{float((labeled['Estado'] == 'Coincide').mean()) * 100:.1f}%"
-        if not labeled.empty
-        else "Sin etiquetas"
-    )
-
-    k1, k2, k3, k4 = st.columns(4)
-    k1.markdown(
-        kpi_card_html("Incidencias visibles", str(total_n), f"{len(in_domain)} puntuadas por API"),
-        unsafe_allow_html=True,
-    )
-    k2.markdown(
-        kpi_card_html(
-            "Avisos sin nivel oficial",
-            str(unlabeled_n),
-            f"{(unlabeled_n / total_n * 100):.0f}% del filtro actual" if total_n else "0%",
-        ),
-        unsafe_allow_html=True,
-    )
-    k3.markdown(
-        kpi_card_html(
-            "Severidad media / alta",
-            str(med_alta),
-            f"{(med_alta / max(len(in_domain), 1) * 100):.0f}% en dominio"
-            if not in_domain.empty
-            else "0%",
-        ),
-        unsafe_allow_html=True,
-    )
-    k4.markdown(
-        kpi_card_html(
-            "Acierto en etiquetadas",
-            acc_txt,
-            f"{len(labeled)} incidencias evaluables",
-        ),
-        unsafe_allow_html=True,
-    )
-
     if filtered.empty and cams_df.empty:
-        st.info("No hay incidencias ni cámaras que coincidan con los filtros seleccionados.")
+        st.info("No hay incidencias ni cámaras para el filtro actual.")
         return
 
     geo = filtered.dropna(subset=["lat", "lon"]).reset_index(drop=True)
-    inspect_df = geo if not geo.empty else filtered
-    keys_list = inspect_df["inc_key"].tolist()
+    inspect_df = filtered if not filtered.empty else pd.DataFrame()
+    keys_list = inspect_df["inc_key"].tolist() if not inspect_df.empty else []
+
     pending_inc = st.session_state.pop("pending_inc_selector", None)
     if pending_inc and pending_inc in keys_list:
         st.session_state["inc_selector"] = pending_inc
     elif keys_list and st.session_state.get("inc_selector") not in keys_list:
-        st.session_state["inc_selector"] = _pick_default_inc_key(inspect_df)
+        st.session_state["inc_selector"] = keys_list[0]
 
-    # Row 2: Height-matched Geospatial + XAI Diagnostics Bento Pair (NO photos here)
-    col_map, col_diag = st.columns([1.3, 1.0], gap="medium")
+    # Row 2: Quick-pick Strip of Captured Accidents & Camera Incidents (up to 4 cards)
+    cam_cards_df = (
+        filtered[filtered["has_t0"] | filtered["has_camera"]].head(4)
+        if not filtered.empty
+        else pd.DataFrame()
+    )
+    active_key = st.session_state.get("inc_selector")
+    if not cam_cards_df.empty:
+        st.markdown(
+            '<div style="font-size:0.78rem;font-weight:700;color:#475569;'
+            'text-transform:uppercase;letter-spacing:0.05em;margin:0.15rem 0 0.35rem 0;">'
+            "Sucesos captados en cámara (selección rápida de 1 clic)</div>",
+            unsafe_allow_html=True,
+        )
+        card_cols = st.columns(4, gap="small")
+        for idx, (_, c_row) in enumerate(cam_cards_df.iterrows()):
+            with card_cols[idx]:
+                with st.container(border=True):
+                    c_key = str(c_row["inc_key"])
+                    is_active = c_key == active_key
+                    badge_cls = (
+                        "capture-badge-acc"
+                        if c_row["Tipo"] == "Accidente"
+                        else "capture-badge-other"
+                    )
+                    cam_name = str(c_row.get("t0_cam_name") or c_row.get("nearest_cam_name") or "-")
+                    dist_km = c_row.get("t0_dist_km")
+                    dist_txt = f"a {dist_km} km" if dist_km is not None else ""
 
-    with col_map:
+                    thumb_uri = c_row.get("t0_annotated_uri") or c_row.get("t0_original_uri")
+                    thumb_bytes = download_s3_image_bytes(thumb_uri) if thumb_uri else None
+                    if thumb_bytes:
+                        st.markdown(
+                            img_data_uri_html(thumb_bytes, height_px=88, alt=cam_name),
+                            unsafe_allow_html=True,
+                        )
+                    else:
+                        st.markdown(
+                            f'<div class="capture-thumb">Cámara cercana en directo<br>'
+                            f"{html.escape(cam_name)} ({html.escape(dist_txt)})</div>",
+                            unsafe_allow_html=True,
+                        )
+
+                    veh_n = int(c_row.get("t0_vehicles") or 0)
+                    meta_line = (
+                        f"{cam_name} · {dist_txt}"
+                        if not bool(c_row.get("has_t0"))
+                        else f"t0: {cam_name} · {veh_n} veh."
+                    )
+                    st.markdown(
+                        f"""
+                        <div class="capture-card" style="margin-top:0.35rem;">
+                          <div style="display:flex;justify-content:space-between;
+                                      align-items:center;gap:0.3rem;">
+                            <span class="{badge_cls}">{html.escape(str(c_row["Tipo"]))}</span>
+                            <span style="font-family:'JetBrains Mono',monospace;font-size:0.75rem;
+                                         font-weight:700;color:#0f172a;">
+                              {html.escape(str(c_row["Carretera"]))}
+                            </span>
+                          </div>
+                          <div style="font-size:0.74rem;color:#475569;margin-top:0.2rem;
+                                      white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"
+                               title="{html.escape(meta_line)}">
+                            {html.escape(meta_line)}
+                          </div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+                    btn_lbl = "En pantalla" if is_active else "Ver en cámara"
+                    if st.button(
+                        btn_lbl,
+                        key=f"quick_card_{idx}_{c_key}",
+                        type="primary" if is_active else "secondary",
+                        disabled=is_active,
+                        width="stretch",
+                    ):
+                        st.session_state["pending_inc_selector"] = c_key
+                        st.session_state["selected_cam_override"] = None
+                        st.rerun()
+
+    # Row 3: Main Split Stage (Left = Focused Map + Prediction XAI | Right = CCTV Evidence Photos)
+    col_left, col_right = st.columns([0.92, 1.42], gap="medium")
+
+    sel_row: pd.Series | None = None
+    with col_left:
         with st.container(border=True):
-            st.markdown(
-                '<div class="bento-head">Mapa operativo de incidencias y red CCTV</div>',
-                unsafe_allow_html=True,
-            )
-            if geo.empty and cams_df.empty:
-                st.info("Ninguna de las incidencias filtradas incluye coordenadas GPS.")
+            if inspect_df.empty:
+                st.info("No hay incidencias activas con este filtro.")
             else:
-                fig_map = _build_map_figure(
+                labels_by_key = {
+                    str(r["inc_key"]): _select_label(r) for _, r in inspect_df.iterrows()
+                }
+                head_col, focus_col = st.columns([1.45, 1.0], vertical_alignment="center")
+                head_col.markdown(
+                    '<div class="bento-head">Suceso y ubicación</div>',
+                    unsafe_allow_html=True,
+                )
+                focus_map = focus_col.toggle("Enfocar aviso", value=True, key="cc_focus_map")
+
+                selected_key = st.selectbox(
+                    "Suceso seleccionado",
+                    options=keys_list,
+                    key="inc_selector",
+                    format_func=lambda k: labels_by_key.get(k, k),
+                    label_visibility="collapsed",
+                )
+                sel_row = inspect_df[inspect_df["inc_key"] == selected_key].iloc[0]
+
+                fig_map = _build_focused_map(
                     geo,
                     cams_df,
-                    show_cameras=show_cameras,
-                    selected_inc_key=st.session_state.get("inc_selector"),
+                    sel_row=sel_row,
+                    focus_selected=focus_map,
                 )
-                event = st.plotly_chart(
+                map_event = st.plotly_chart(
                     fig_map,
                     key="live_inc_map",
                     on_select="rerun",
                     selection_mode="points",
                     width="stretch",
                 )
-                st.caption(
-                    "Clica una incidencia (halo blanco) o una cámara azul para actualizar "
-                    "el diagnóstico XAI y la estación visual inferior."
-                )
-                clicked_token = _extract_clicked_token(event)
+                clicked_token = _extract_clicked_token(map_event)
                 if clicked_token is None:
                     st.session_state["last_map_token"] = None
                 elif clicked_token != st.session_state.get("last_map_token"):
                     st.session_state["last_map_token"] = clicked_token
                     if clicked_token.startswith("inc:"):
                         inc_k = clicked_token.split("inc:", 1)[1]
-                        if inc_k in set(geo["inc_key"].tolist()):
+                        if inc_k in set(keys_list):
                             st.session_state["pending_inc_selector"] = inc_k
                             st.session_state["selected_cam_override"] = None
                             st.rerun()
@@ -605,33 +749,7 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
                         st.session_state["selected_cam_override"] = cam_id
                         st.rerun()
 
-    sel_row: pd.Series | None = None
-    with col_diag:
-        with st.container(border=True):
-            st.markdown(
-                '<div class="bento-head">Diagnóstico predictivo y explicabilidad XAI</div>',
-                unsafe_allow_html=True,
-            )
-            if inspect_df.empty:
-                st.info(
-                    "Amplía 'Alcance' para inspeccionar avisos o selecciona una cámara en el mapa."
-                )
-            else:
-                labels_by_key = {
-                    str(r["inc_key"]): (
-                        f"{r['Carretera']} ({r['Provincia']}) · {r['Tipo']} "
-                        f"— {r['Prediccion']}"
-                        + (f" {r['Confianza (%)']:.0f}%" if r["Prediccion"] != "RUTINARIO" else "")
-                    )
-                    for _, r in inspect_df.iterrows()
-                }
-                selected_key = st.selectbox(
-                    "Incidencia seleccionada",
-                    options=keys_list,
-                    key="inc_selector",
-                    format_func=lambda k: labels_by_key.get(k, k),
-                )
-                sel_row = inspect_df[inspect_df["inc_key"] == selected_key].iloc[0]
+                # Compact IA Severity + XAI Tornado + Context inside Left Card
                 pred_sev = str(sel_row["Prediccion"])
                 conf_pct = float(sel_row["Confianza (%)"])
 
@@ -661,7 +779,7 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
                     bars_html = ""
                     xai_html = ""
                     ctx_html = ""
-                    conf_line = "Excluido del scoring ML (boletín estacional/puerto)"
+                    conf_line = "Excluido del scoring ML (boletín rutinario)"
                 else:
                     xai_factors, ctx_applied = fetch_incidence_explanation(
                         str(sel_row["inc_key"]),
@@ -675,93 +793,79 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
                     )
                     xai_html = explanation_tornado_html(xai_factors, predicted_sev=pred_sev)
                     ctx_html = context_applied_html(ctx_applied)
-                    conf_line = (
-                        f"Confianza: <strong>{conf_pct:.1f}%</strong> ({_clarity_cue(conf_pct)})"
-                    )
+                    conf_line = f"Confianza IA: <strong>{conf_pct:.1f}%</strong>"
 
-                context_lines: list[str] = []
-                if dx_txt:
-                    context_lines.append(
-                        f"<strong>Detalle oficial DT-GV (DATEX II):</strong> {html.escape(dx_txt)}"
-                    )
-                if osm_txt and pred_sev == "RUTINARIO":
-                    context_lines.append(
-                        f"<strong>Geometría vía (OSM):</strong> {html.escape(osm_txt)}"
-                    )
-                callout_html = (
-                    '<div class="info-callout" style="margin-top:0.5rem;">'
-                    + "<br>".join(context_lines)
-                    + "</div>"
-                    if context_lines
+                dtgv_html = (
+                    f'<div class="info-callout" style="margin-top:0.42rem;">'
+                    f"<strong>DT-GV (DATEX II):</strong> {html.escape(dx_txt)}</div>"
+                    if dx_txt
+                    else ""
+                )
+                osm_fallback_html = (
+                    f'<div class="info-callout" style="margin-top:0.42rem;">'
+                    f"<strong>Geometría vía (OSM):</strong> {html.escape(osm_txt)}</div>"
+                    if osm_txt and not ctx_html
                     else ""
                 )
 
                 st.markdown(
                     f"""
-                    <div class="section-card" style="margin-bottom:0.25rem;">
+                    <div style="border-top:1px solid #e2e8f0;padding-top:0.48rem;
+                                margin-top:0.2rem;">
                       <div style="display:flex;justify-content:space-between;align-items:center;
-                                  gap:0.5rem;flex-wrap:wrap;">
+                                  gap:0.45rem;flex-wrap:wrap;">
                         <div>
-                          <span style="font-size:1.05rem;font-weight:700;color:#0f172a;">
+                          <span style="font-size:0.98rem;font-weight:700;color:#0f172a;">
                             {html.escape(str(sel_row["Carretera"]))}
                           </span>
-                          <span style="color:#64748b;font-size:0.83rem;">
+                          <span style="color:#64748b;font-size:0.79rem;">
                             · {html.escape(str(sel_row["Provincia"]))} ·
                             {html.escape(str(sel_row["Municipio"]))}
                           </span>
                         </div>
                         <div>{severity_badge_html(pred_sev)}</div>
                       </div>
-                      <div style="color:#475569;font-size:0.81rem;margin-top:0.35rem;
-                                  line-height:1.45;">
+                      <div style="color:#475569;font-size:0.78rem;margin-top:0.25rem;
+                                  line-height:1.42;">
                         <strong>{html.escape(str(sel_row["Tipo"]))}</strong>
                         ({html.escape(str(sel_row["Causa"]))}) ·
-                        Sentido: {html.escape(str(sel_row["Sentido"]))} ·
-                        Inicio: {html.escape(str(sel_row["Fecha"] or "-"))}<br>
-                        Nivel oficial:
-                        <strong>{html.escape(str(sel_row["Nivel oficial"]))}</strong> ·
+                        Sentido: {html.escape(str(sel_row["Sentido"]))}<br>
+                        Oficial: <strong>{html.escape(str(sel_row["Nivel oficial"]))}</strong> ·
                         {conf_line}
                       </div>
                       {bars_html}
                       {xai_html}
                       {ctx_html}
-                      {callout_html}
+                      {dtgv_html}
+                      {osm_fallback_html}
                     </div>
                     """,
                     unsafe_allow_html=True,
                 )
-                if pred_sev == "RUTINARIO":
-                    st.info(
-                        "Boletín rutinario fuera de distribución: puertos de montaña y "
-                        "vialidad invernal se excluyen del modelo para evitar deriva espuria."
-                    )
 
-    # Row 3: Full-width CCTV Station (zero whitespace!)
-    if sel_row is not None:
-        _render_cctv_station(sel_row)
-    elif st.session_state.get("selected_cam_override"):
-        _render_cctv_station(pd.Series({"lat": None, "lon": None}))
+    with col_right:
+        if sel_row is not None:
+            _render_evidence_panel(sel_row)
+        elif st.session_state.get("selected_cam_override"):
+            _render_evidence_panel(pd.Series({"lat": None, "lon": None}))
 
-    # Row 4: Interactive Queue + Snapshots + Distribution Tabs
-    tab_queue, tab_snaps, tab_stats = st.tabs(
-        [
-            "Cola interactiva de incidencias",
-            "Capturas automáticas (t0) y alertas Telegram",
-            "Distribución por severidad y provincia",
-        ]
-    )
-
-    with tab_queue:
+    # Row 4: Interactive Prioritized Table (Evidencia CCTV first!)
+    with st.container(border=True):
+        st.markdown(
+            '<div class="bento-head">Listado de incidencias priorizadas (clica una fila '
+            "para ver su cámara)</div>",
+            unsafe_allow_html=True,
+        )
         cols = [
-            "Fecha",
-            "Provincia",
+            "Evidencia CCTV",
+            "Tipo",
             "Carretera",
             "Municipio",
-            "Tipo",
+            "Provincia",
             "Causa",
+            "Fecha",
             "Nivel oficial",
             "Prediccion",
-            "Estado",
             "Confianza (%)",
         ]
         table_event = st.dataframe(
@@ -785,8 +889,8 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
                 st.session_state["selected_cam_override"] = None
                 st.rerun()
 
-    with tab_snaps:
-        recent_snaps = load_recent_snapshots(limit=10)
+    with st.expander("Historial de capturas automáticas t0 y alertas Telegram", expanded=False):
+        recent_snaps = load_recent_snapshots(limit=12)
         if recent_snaps.empty:
             st.info(
                 "Sin capturas t0 registradas todavía. DAG `04_capture_live_snapshots` cada 10m."
@@ -794,47 +898,7 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
         else:
             st.dataframe(recent_snaps, width="stretch", hide_index=True)
 
-    with tab_stats:
-        c_sev, c_prov = st.columns(2)
-        with c_sev:
-            sev_order = [
-                s
-                for s in ("BAJA", "MEDIA", "ALTA", "RUTINARIO")
-                if s in set(filtered["Prediccion"])
-            ]
-            if not sev_order:
-                sev_order = ["BAJA", "MEDIA", "ALTA"]
-            sev_counts = (
-                filtered["Prediccion"].value_counts().reindex(sev_order, fill_value=0).reset_index()
-            )
-            sev_counts.columns = ["Severidad", "Incidencias"]
-            fig_sev = px.bar(
-                sev_counts,
-                x="Severidad",
-                y="Incidencias",
-                color="Severidad",
-                color_discrete_map=SEVERITY_COLORS,
-                title="Distribución de severidad estimada",
-            )
-            apply_clean_plotly_layout(fig_sev, height=250, legend_below=False)
-            fig_sev.update_layout(showlegend=False)
-            st.plotly_chart(fig_sev, width="stretch")
-
-        with c_prov:
-            prov_counts = filtered["Provincia"].value_counts().reset_index()
-            prov_counts.columns = ["Provincia", "Incidencias"]
-            fig_prov = px.bar(
-                prov_counts,
-                x="Incidencias",
-                y="Provincia",
-                orientation="h",
-                title="Incidencias por provincia",
-            )
-            fig_prov.update_traces(marker_color="#0f172a")
-            apply_clean_plotly_layout(fig_prov, height=250, legend_below=False)
-            st.plotly_chart(fig_prov, width="stretch")
-
     st.caption(
-        "Atribución de datos: © OpenStreetMap contributors (ODbL) para geometría vial · "
+        "Atribución de datos: © OpenStreetMap contributors (ODbL) · "
         "Open Data Euskadi / Trafikoa · NAP DGT (DT-GV DATEX II v1.0)."
     )

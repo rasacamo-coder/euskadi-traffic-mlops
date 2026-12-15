@@ -266,6 +266,8 @@ def test_permutation_importances_and_frontend_chunking_filters_ood(monkeypatch) 
     fe_client.fetch_and_score_live_incidences.clear()
     monkeypatch.setattr(fe_client, "EuskadiTrafficClient", _FakeTrafficClient)
     monkeypatch.setattr(fe_client, "call_api", _fake_call_api)
+    monkeypatch.setattr(fe_client, "load_valid_snapshots_map", lambda: {})
+    monkeypatch.setattr(fe_client, "fetch_active_cameras", lambda: pd.DataFrame())
 
     df, err = fe_client.fetch_and_score_live_incidences(max_pages=35)
     assert err is None
@@ -274,3 +276,72 @@ def test_permutation_importances_and_frontend_chunking_filters_ood(monkeypatch) 
     assert int((df["Prediccion"] == "RUTINARIO").sum()) == 150
     assert int((df["Estado"] == "Fuera del modelo").sum()) == 150
     fe_client.fetch_and_score_live_incidences.clear()
+
+
+def test_attach_camera_evidence_prioritizes_captured_accidents() -> None:
+    from traffic_mlops.frontend.api_client import _attach_camera_and_snapshot_evidence
+    from traffic_mlops.frontend.styles import context_applied_html
+
+    base_df = pd.DataFrame(
+        [
+            {
+                "incidence_id": "other-nocam",
+                "Tipo": "Seguridad vial",
+                "Prediccion": "MEDIA",
+                "lat": 43.1,
+                "lon": -2.5,
+            },
+            {
+                "incidence_id": "acc-t0",
+                "Tipo": "Accidente",
+                "Prediccion": "ALTA",
+                "lat": 43.33,
+                "lon": -2.99,
+            },
+            {
+                "incidence_id": "acc-livecam",
+                "Tipo": "Accidente",
+                "Prediccion": "MEDIA",
+                "lat": 43.26,
+                "lon": -2.93,
+            },
+        ]
+    )
+    cams_df = pd.DataFrame(
+        [
+            {
+                "camera_id": "c1",
+                "camera_name": "Bilbao Centro",
+                "latitude": 43.261,
+                "longitude": -2.931,
+            }
+        ]
+    )
+    snaps_map = {
+        "acc-t0": {
+            "incidence_id": "acc-t0",
+            "camera_name": "Bomberos Artaza",
+            "distance_km": 0.01,
+            "vehicle_count": 8,
+            "annotated_s3_uri": "s3://cctv-snapshots/a.jpg",
+            "original_s3_uri": "s3://cctv-snapshots/o.jpg",
+        }
+    }
+    enriched = _attach_camera_and_snapshot_evidence(base_df, cams_df, snaps_map)
+    assert list(enriched["incidence_id"]) == ["acc-t0", "acc-livecam", "other-nocam"]
+    assert enriched.iloc[0]["Evidencia CCTV"] == "Foto t0 (8 veh)"
+    assert enriched.iloc[1]["has_camera"]
+
+    ctx_html = context_applied_html(
+        {
+            "hour": 18,
+            "time_slot": "hora_punta_tarde",
+            "temp_c": 11.5,
+            "weather_source": "feature_store",
+            "osm_highway": "motorway",
+            "osm_lanes": 3,
+            "osm_maxspeed": 120,
+        }
+    )
+    assert "Hora punta tarde" in ctx_html
+    assert "Autopista" in ctx_html

@@ -1,16 +1,17 @@
-"""Minimal client helpers for FastAPI, Open Data Euskadi, PostgreSQL, and MinIO."""
+"""Client helpers for FastAPI, Open Data Euskadi, Vision API, PostgreSQL, and MinIO."""
 
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import boto3
+import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
-from sqlalchemy import create_engine, text
+from sqlalchemy import bindparam, create_engine, text
 
 from traffic_mlops.config import get_settings
 from traffic_mlops.features.preprocessing import (
@@ -27,6 +28,7 @@ API_URL = settings.api_base_url.rstrip("/")
 VISION_API_URL = settings.vision_api_url.rstrip("/")
 ROUTINE_OOD_TYPES = {"Puertos de montaña", "Vialidad invernal tramos"}
 BATCH_CHUNK_SIZE = 200
+_MIN_VALID_JPEG_BYTES = 10000
 
 
 def get_service_links() -> list[tuple[str, str, str]]:
@@ -99,8 +101,216 @@ def get_s3_client():
 
 
 @st.cache_data(ttl=120, show_spinner=False)
+def load_valid_snapshots_map() -> dict[str, dict[str, Any]]:
+    """Load captured t0 snapshots from PostgreSQL, filtering out <10 KB placeholder images."""
+    try:
+        with get_db_engine().connect() as conn:
+            rows = (
+                conn.execute(
+                    text(
+                        """
+                        SELECT incidence_id, captured_at, incidence_start, incidence_type,
+                               camera_id, camera_name, distance_km, vehicle_count, cars,
+                               heavy_vehicles, traffic_label, light_label, visibility_label,
+                               original_s3_uri, annotated_s3_uri, road, province
+                        FROM dw.incidence_snapshots
+                        WHERE status = 'captured'
+                        ORDER BY captured_at DESC
+                        """
+                    )
+                )
+                .mappings()
+                .all()
+            )
+    except Exception:
+        return {}
+
+    s3 = None
+    try:
+        s3 = get_s3_client()
+    except Exception:
+        s3 = None
+
+    valid_map: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        item = dict(row)
+        inc_id = str(item.get("incidence_id") or "").strip()
+        if not inc_id:
+            continue
+        uri = str(item.get("original_s3_uri") or item.get("annotated_s3_uri") or "")
+        if s3 is not None and uri.startswith("s3://"):
+            bucket, _, key = uri[5:].partition("/")
+            if bucket and key:
+                try:
+                    head = s3.head_object(Bucket=bucket, Key=key)
+                    if int(head.get("ContentLength") or 0) < _MIN_VALID_JPEG_BYTES:
+                        continue
+                except Exception:
+                    pass
+        valid_map[inc_id] = item
+    return valid_map
+
+
+def _recover_recent_captured_incidences(
+    missing_ids: list[str],
+) -> list[dict[str, Any]]:
+    """Fetch recent captured incidences from dw.traffic_incidences if absent from live feed."""
+    if not missing_ids:
+        return []
+    try:
+        stmt = text(
+            """
+            SELECT incidence_id, incidence_type, province, cause, city_town,
+                   start_date, pk_start, pk_end, direction, road,
+                   latitude, longitude, incidence_level
+            FROM dw.traffic_incidences
+            WHERE incidence_id IN :ids
+            """
+        ).bindparams(bindparam("ids", expanding=True))
+        with get_db_engine().connect() as conn:
+            rows = conn.execute(stmt, {"ids": missing_ids}).mappings().all()
+    except Exception:
+        return []
+
+    recovered: list[dict[str, Any]] = []
+    for r in rows:
+        sd = r.get("start_date")
+        recovered.append(
+            {
+                "incidenceId": r.get("incidence_id"),
+                "incidenceType": r.get("incidence_type"),
+                "province": r.get("province"),
+                "cause": r.get("cause"),
+                "cityTown": r.get("city_town"),
+                "startDate": sd.isoformat() if hasattr(sd, "isoformat") else sd,
+                "pkStart": r.get("pk_start"),
+                "pkEnd": r.get("pk_end"),
+                "direction": r.get("direction"),
+                "road": r.get("road"),
+                "latitude": r.get("latitude"),
+                "longitude": r.get("longitude"),
+                "incidenceLevel": r.get("incidence_level"),
+            }
+        )
+    return recovered
+
+
+def _attach_camera_and_snapshot_evidence(
+    df: pd.DataFrame,
+    cams_df: pd.DataFrame,
+    snaps_map: dict[str, dict[str, Any]],
+) -> pd.DataFrame:
+    """Enrich live dataframe with nearest active camera distance, t0 snapshot info, and priority."""
+    if df.empty:
+        return df
+
+    out = df.copy()
+    n = len(out)
+    nearest_km: list[float | None] = [None] * n
+    nearest_name: list[str | None] = [None] * n
+
+    if (
+        not cams_df.empty
+        and "latitude" in cams_df.columns
+        and "longitude" in cams_df.columns
+        and "lat" in out.columns
+        and "lon" in out.columns
+    ):
+        valid_mask = out["lat"].notna() & out["lon"].notna()
+        if valid_mask.any():
+            cam_lats = np.radians(cams_df["latitude"].to_numpy(dtype=float))
+            cam_lons = np.radians(cams_df["longitude"].to_numpy(dtype=float))
+            cam_names = cams_df["camera_name"].astype(str).tolist()
+
+            inc_lats = np.radians(out.loc[valid_mask, "lat"].to_numpy(dtype=float))[:, None]
+            inc_lons = np.radians(out.loc[valid_mask, "lon"].to_numpy(dtype=float))[:, None]
+            dlat = cam_lats[None, :] - inc_lats
+            dlon = cam_lons[None, :] - inc_lons
+            a = (
+                np.sin(dlat / 2.0) ** 2
+                + np.cos(inc_lats) * np.cos(cam_lats[None, :]) * np.sin(dlon / 2.0) ** 2
+            )
+            dists_km = 6371.0 * 2.0 * np.arcsin(np.clip(np.sqrt(a), 0.0, 1.0))
+            min_idx = np.argmin(dists_km, axis=1)
+            min_dists = dists_km[np.arange(len(min_idx)), min_idx]
+
+            valid_positions = np.flatnonzero(valid_mask.to_numpy())
+            for pos, c_idx, dist_v in zip(valid_positions, min_idx, min_dists, strict=False):
+                nearest_km[pos] = round(float(dist_v), 2)
+                nearest_name[pos] = cam_names[int(c_idx)]
+
+    has_t0_col: list[bool] = []
+    t0_veh_col: list[int] = []
+    t0_cam_col: list[str] = []
+    t0_dist_col: list[float | None] = []
+    t0_ann_col: list[str | None] = []
+    t0_orig_col: list[str | None] = []
+    has_cam_col: list[bool] = []
+    ev_label_col: list[str] = []
+
+    for idx, iid in enumerate(out["incidence_id"].astype(str).tolist()):
+        snap = snaps_map.get(iid)
+        n_km = nearest_km[idx]
+        if snap is not None:
+            veh_n = int(snap.get("vehicle_count") or 0)
+            has_t0_col.append(True)
+            t0_veh_col.append(veh_n)
+            t0_cam_col.append(str(snap.get("camera_name") or snap.get("camera_id") or "-"))
+            t0_dist_col.append(
+                round(float(snap["distance_km"]), 2)
+                if snap.get("distance_km") is not None
+                else n_km
+            )
+            t0_ann_col.append(snap.get("annotated_s3_uri"))
+            t0_orig_col.append(snap.get("original_s3_uri"))
+            has_cam_col.append(True)
+            ev_label_col.append(f"Foto t0 ({veh_n} veh)" if veh_n > 0 else "Foto inicial t0")
+        else:
+            has_t0_col.append(False)
+            t0_veh_col.append(-1)
+            t0_cam_col.append(str(nearest_name[idx] or ""))
+            t0_dist_col.append(n_km)
+            t0_ann_col.append(None)
+            t0_orig_col.append(None)
+            within_cam = n_km is not None and n_km <= 3.0
+            has_cam_col.append(within_cam)
+            if within_cam and n_km is not None:
+                ev_label_col.append(f"Cámara a {n_km:.1f} km")
+            else:
+                ev_label_col.append("Sin cámara (<3 km)")
+
+    out["nearest_cam_km"] = nearest_km
+    out["nearest_cam_name"] = nearest_name
+    out["has_t0"] = has_t0_col
+    out["t0_vehicles"] = t0_veh_col
+    out["t0_cam_name"] = t0_cam_col
+    out["t0_dist_km"] = t0_dist_col
+    out["t0_annotated_uri"] = t0_ann_col
+    out["t0_original_uri"] = t0_orig_col
+    out["has_camera"] = has_cam_col
+    out["Evidencia CCTV"] = ev_label_col
+
+    is_acc = out["Tipo"] == "Accidente"
+    out["_p1"] = (is_acc & out["has_t0"]).astype(int)
+    out["_p2"] = (is_acc & out["has_camera"]).astype(int)
+    out["_p3"] = out["has_t0"].astype(int)
+    out["_p4"] = out["has_camera"].astype(int)
+    out["_p5"] = is_acc.astype(int)
+    out["_p6"] = out["Prediccion"].isin(["ALTA", "MEDIA"]).astype(int)
+    out = (
+        out.sort_values(
+            by=["_p1", "t0_vehicles", "_p2", "_p3", "_p4", "_p5", "_p6"],
+            ascending=False,
+        )
+        .drop(columns=["_p1", "_p2", "_p3", "_p4", "_p5", "_p6"])
+        .reset_index(drop=True)
+    )
+    return out
+
+
+@st.cache_data(ttl=120, show_spinner=False)
 def fetch_and_score_live_incidences(max_pages: int = 35) -> tuple[pd.DataFrame, str | None]:
-    """Fetch today's Open Data Euskadi incidences and score in-domain items in chunks."""
+    """Fetch live incidences, score in-domain items in chunks, and attach CCTV evidence."""
     client = EuskadiTrafficClient()
     try:
         raw_items = client.fetch_incidences_by_date(date.today(), max_pages=max_pages)
@@ -119,6 +329,22 @@ def fetch_and_score_live_incidences(max_pages: int = 35) -> tuple[pd.DataFrame, 
             seen_ids.add(inc_id)
         deduped_items.append(item)
     raw_items = deduped_items
+
+    snaps_map = load_valid_snapshots_map()
+    cutoff_24h = datetime.now(UTC) - timedelta(hours=24)
+    missing_captured: list[str] = []
+    for inc_id, snap in snaps_map.items():
+        if inc_id in seen_ids:
+            continue
+        cap_ts = pd.to_datetime(snap.get("captured_at"), errors="coerce", utc=True)
+        if pd.notna(cap_ts) and cap_ts.to_pydatetime() >= cutoff_24h:
+            missing_captured.append(inc_id)
+    if missing_captured:
+        for rec in _recover_recent_captured_incidences(missing_captured):
+            rid = str(rec.get("incidenceId") or "").strip()
+            if rid and rid not in seen_ids:
+                seen_ids.add(rid)
+                raw_items.append(rec)
 
     if not raw_items:
         return pd.DataFrame(), None
@@ -210,7 +436,12 @@ def fetch_and_score_live_incidences(max_pages: int = 35) -> tuple[pd.DataFrame, 
             else:
                 row["Estado"] = "Difiere"
 
-    return pd.DataFrame(display_rows), None
+    scored_df = pd.DataFrame(display_rows)
+    try:
+        cams_df = fetch_active_cameras()
+    except Exception:
+        cams_df = pd.DataFrame()
+    return _attach_camera_and_snapshot_evidence(scored_df, cams_df, snaps_map), None
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -255,34 +486,12 @@ def fetch_camera_analysis_by_id(camera_id: str) -> tuple[bool, Any]:
     return call_vision_api(f"/cameras/{camera_id}/analyze?include_images=true", timeout=20)
 
 
-@st.cache_data(ttl=180, show_spinner=False)
 def load_incidence_snapshot(incidence_id: str) -> dict[str, Any] | None:
-    """Return archived first-seen (t0) snapshot metadata for an incidence if captured."""
+    """Return validated first-seen (t0) snapshot metadata for an incidence if captured."""
     clean_id = str(incidence_id or "").strip()
     if not clean_id:
         return None
-    try:
-        with get_db_engine().connect() as conn:
-            row = (
-                conn.execute(
-                    text(
-                        """
-                        SELECT incidence_id, captured_at, camera_id, camera_name,
-                               distance_km, vehicle_count, cars, heavy_vehicles,
-                               traffic_label, light_label, visibility_label,
-                               original_s3_uri, annotated_s3_uri, road, province
-                        FROM dw.incidence_snapshots
-                        WHERE incidence_id = :id AND status = 'captured'
-                        """
-                    ),
-                    {"id": clean_id},
-                )
-                .mappings()
-                .first()
-            )
-        return dict(row) if row else None
-    except Exception:
-        return None
+    return load_valid_snapshots_map().get(clean_id)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -364,7 +573,7 @@ def load_recent_snapshots(limit: int = 8) -> pd.DataFrame:
 
 
 def load_monitoring_snapshot() -> dict[str, Any]:
-    """Load warehouse counts, prediction latency stats, and drift runs from PostgreSQL."""
+    """Load warehouse counts, latency stats, drift runs, and latest column drift from PostgreSQL."""
     with get_db_engine().connect() as conn:
         counts_res = conn.execute(
             text(
@@ -418,7 +627,32 @@ def load_monitoring_snapshot() -> dict[str, Any]:
         )
         drift_df = pd.DataFrame([dict(r) for r in drift_res.mappings().all()])
 
-    return {"counts": counts_df, "avg_latency_ms": avg_lat, "drift": drift_df}
+        latest_cols_df = pd.DataFrame()
+        try:
+            cols_res = conn.execute(
+                text(
+                    """
+                    SELECT column_name, column_type, stattest_name,
+                           ROUND(drift_score::numeric, 4) AS drift_score,
+                           drift_detected
+                    FROM monitoring.column_drift_metrics
+                    WHERE drift_run_id = (
+                        SELECT id FROM monitoring.drift_metrics ORDER BY run_at DESC LIMIT 1
+                    )
+                    ORDER BY drift_detected DESC, drift_score DESC
+                    """
+                )
+            )
+            latest_cols_df = pd.DataFrame([dict(r) for r in cols_res.mappings().all()])
+        except Exception:
+            latest_cols_df = pd.DataFrame()
+
+    return {
+        "counts": counts_df,
+        "avg_latency_ms": avg_lat,
+        "drift": drift_df,
+        "latest_columns": latest_cols_df,
+    }
 
 
 def list_evidently_reports() -> list[str]:

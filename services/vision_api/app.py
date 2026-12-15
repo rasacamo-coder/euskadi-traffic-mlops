@@ -145,6 +145,13 @@ def _probe_camera_url(url: str, timeout: int = 5) -> bool:
             resp.close()
         if not resp.ok:
             return False
+        clen = resp.headers.get("Content-Length")
+        if clen is not None:
+            try:
+                if int(clen) < 10000:
+                    return False
+            except ValueError:
+                pass
         ctype = str(resp.headers.get("Content-Type") or "").lower()
         if "text/html" in ctype:
             return False
@@ -250,7 +257,7 @@ def _fetch_camera_image(url: str, timeout: int = 8) -> bytes | None:
             timeout=timeout,
             headers={"User-Agent": "Mozilla/5.0"},
         )
-        if not resp.ok or len(resp.content) <= 1500:
+        if not resp.ok or len(resp.content) < 10000:
             return None
         with Image.open(io.BytesIO(resp.content)) as img:
             img.verify()

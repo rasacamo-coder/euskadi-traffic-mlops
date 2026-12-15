@@ -1,7 +1,8 @@
-"""Nordic SaaS editorial styles, Top App Bar CSS, probability bars, Tornado XAI & context strips."""
+"""Nordic SaaS design system, depth cards, Tornado XAI, CCTV gallery & verdict banners."""
 
 from __future__ import annotations
 
+import base64
 import html
 from typing import Any
 
@@ -14,6 +15,27 @@ SEVERITY_COLORS: dict[str, str] = {
     "RUTINARIO": "#64748b",
 }
 
+_SLOT_LABELS_ES: dict[str, str] = {
+    "madrugada": "Madrugada",
+    "hora_punta_manana": "Hora punta mañana",
+    "mediodia": "Mediodía",
+    "hora_punta_tarde": "Hora punta tarde",
+    "noche": "Noche",
+}
+
+_HIGHWAY_LABELS_ES: dict[str, str] = {
+    "motorway": "Autopista",
+    "motorway_link": "Enlace autopista",
+    "trunk": "Autovía",
+    "trunk_link": "Enlace autovía",
+    "primary": "Red primaria",
+    "primary_link": "Enlace primaria",
+    "secondary": "Red secundaria",
+    "tertiary": "Red local",
+    "unclassified": "Vía convencional",
+    "residential": "Travesía urbana",
+}
+
 EDITORIAL_CSS = """
 <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&display=swap');
@@ -21,35 +43,36 @@ EDITORIAL_CSS = """
     html, body, [class*="css"] {
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     }
+    .stApp {
+        background-color: #f8fafc;
+    }
     section[data-testid="stSidebar"],
     div[data-testid="collapsedControl"] {
         display: none !important;
     }
     .block-container {
-        padding-top: 1.35rem;
+        padding-top: 1.15rem;
         padding-bottom: 2.2rem;
-        max-width: 1440px;
+        max-width: 1460px;
     }
     header[data-testid="stHeader"] {
         background: transparent !important;
-        height: 2.2rem !important;
+        height: 2rem !important;
+    }
+
+    /* Crisp white surface cards over soft #f8fafc canvas */
+    div[data-testid="stVerticalBlockBorderWrapper"] {
+        background: #ffffff;
+        border: 1px solid #e2e8f0 !important;
+        border-radius: 12px !important;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
     }
 
     /* Top App Bar */
-    .app-topbar {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 1rem;
-        padding: 0.45rem 0 0.65rem 0;
-        border-bottom: 1px solid #e2e8f0;
-        margin-bottom: 0.65rem;
-        flex-wrap: wrap;
-    }
     .app-brand {
         display: flex;
         align-items: center;
-        gap: 0.75rem;
+        gap: 0.72rem;
     }
     .app-brand-title {
         font-size: 1.12rem;
@@ -62,7 +85,7 @@ EDITORIAL_CSS = """
     .app-brand-sub {
         font-size: 0.78rem;
         color: #64748b;
-        margin: 0.12rem 0 0 0;
+        margin: 0.1rem 0 0 0;
     }
     .status-row {
         display: flex;
@@ -70,6 +93,12 @@ EDITORIAL_CSS = """
         justify-content: flex-end;
         gap: 0.45rem;
         flex-wrap: nowrap;
+    }
+
+    /* Segmented control contrast */
+    div[data-testid="stSegmentedControl"] {
+        background: #ffffff;
+        border-radius: 10px;
     }
 
     /* Service Link Chips inside popover */
@@ -108,46 +137,46 @@ EDITORIAL_CSS = """
         border-radius: 5px;
     }
 
-    /* Signature Hero Banner */
+    /* Compact Hero Banner */
     .hero-banner {
         background: linear-gradient(135deg, #0f172a 0%, #1e293b 55%, #172554 100%);
         border: 1px solid #1e3a8a;
         border-radius: 14px;
-        padding: 1.45rem 1.7rem;
-        margin-bottom: 1rem;
+        padding: 1.25rem 1.55rem;
+        margin-bottom: 0.9rem;
         color: #f8fafc;
         box-shadow: 0 10px 25px -10px rgba(15, 23, 42, 0.35);
     }
     .hero-eyebrow {
         display: inline-block;
         font-family: 'JetBrains Mono', monospace;
-        font-size: 0.7rem;
+        font-size: 0.69rem;
         letter-spacing: 0.09em;
         text-transform: uppercase;
         color: #93c5fd;
         background: rgba(59, 130, 246, 0.16);
         border: 1px solid rgba(147, 197, 253, 0.3);
-        padding: 0.2rem 0.6rem;
+        padding: 0.18rem 0.58rem;
         border-radius: 999px;
-        margin-bottom: 0.55rem;
+        margin-bottom: 0.48rem;
     }
     .hero-title {
-        font-size: 1.62rem;
+        font-size: 1.52rem;
         font-weight: 700;
         letter-spacing: -0.025em;
         line-height: 1.2;
-        margin: 0 0 0.45rem 0;
+        margin: 0 0 0.4rem 0;
         color: #ffffff;
     }
     .hero-lead {
-        font-size: 0.92rem;
-        line-height: 1.56;
+        font-size: 0.9rem;
+        line-height: 1.54;
         color: #cbd5e1;
         margin: 0;
         max-width: 960px;
     }
 
-    /* Status pills with pulsing live indicator */
+    /* Status pills */
     @keyframes pulse-live {
         0% { box-shadow: 0 0 0 0 rgba(22, 163, 74, 0.55); }
         70% { box-shadow: 0 0 0 6px rgba(22, 163, 74, 0); }
@@ -177,15 +206,15 @@ EDITORIAL_CSS = """
         animation: pulse-live 2.2s infinite;
     }
 
-    /* Compact Bento KPI cards */
+    /* Bento KPI cards */
     .kpi-card {
         background: #ffffff;
         border: 1px solid #e2e8f0;
         border-top: 3px solid #0f172a;
-        border-radius: 10px;
+        border-radius: 11px;
         padding: 0.72rem 0.95rem;
-        min-height: 112px;
-        margin-bottom: 0.5rem;
+        min-height: 108px;
+        margin-bottom: 0.45rem;
         box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
     }
     .kpi-label {
@@ -199,60 +228,59 @@ EDITORIAL_CSS = """
     .kpi-value {
         font-family: 'JetBrains Mono', monospace;
         font-variant-numeric: tabular-nums;
-        font-size: 1.38rem;
+        font-size: 1.32rem;
         font-weight: 700;
         color: #0f172a;
         line-height: 1.18;
     }
     .kpi-note {
-        font-size: 0.76rem;
+        font-size: 0.75rem;
         color: #475569;
-        margin-top: 0.2rem;
+        margin-top: 0.22rem;
     }
 
-    /* Bento section titles & workflow cards */
+    /* Bento headings & workflow cards */
     .bento-head {
-        font-size: 0.92rem;
+        font-size: 0.94rem;
         font-weight: 700;
         color: #0f172a;
-        margin: 0 0 0.45rem 0;
+        margin: 0 0 0.4rem 0;
         letter-spacing: -0.01em;
     }
     .section-card {
         background: #ffffff;
         border: 1px solid #e2e8f0;
         border-radius: 10px;
-        padding: 0.9rem 1.05rem;
-        margin-bottom: 0.7rem;
-        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+        padding: 0.82rem 0.95rem;
+        margin-bottom: 0.55rem;
     }
     .section-step {
         font-family: 'JetBrains Mono', monospace;
-        font-size: 0.71rem;
+        font-size: 0.69rem;
         font-weight: 700;
         color: #1d4ed8;
         background: #eff6ff;
         border: 1px solid #bfdbfe;
         display: inline-block;
-        padding: 0.1rem 0.45rem;
+        padding: 0.08rem 0.42rem;
         border-radius: 5px;
-        margin-bottom: 0.42rem;
+        margin-bottom: 0.35rem;
     }
     .section-title {
-        font-size: 0.95rem;
+        font-size: 0.92rem;
         font-weight: 700;
         color: #0f172a;
-        margin: 0 0 0.4rem 0;
+        margin: 0 0 0.32rem 0;
     }
     .info-callout {
         background: #f8fafc;
         border: 1px solid #e2e8f0;
         border-left: 3px solid #2563eb;
         border-radius: 8px;
-        padding: 0.65rem 0.85rem;
-        font-size: 0.81rem;
+        padding: 0.58rem 0.78rem;
+        font-size: 0.79rem;
         color: #1e293b;
-        line-height: 1.45;
+        line-height: 1.44;
     }
     .sev-pill {
         display: inline-flex;
@@ -260,22 +288,115 @@ EDITORIAL_CSS = """
         gap: 0.36rem;
         padding: 0.2rem 0.62rem;
         border-radius: 999px;
-        font-size: 0.76rem;
+        font-size: 0.75rem;
         font-weight: 700;
+    }
+
+    /* Snapshot gallery cards & visual verdict banners */
+    .capture-card {
+        padding-bottom: 0.25rem;
+    }
+    .capture-thumb {
+        width: 100%;
+        height: 92px;
+        border-radius: 8px;
+        border: 1px solid #e2e8f0;
+        background: linear-gradient(135deg, #f1f5f9 0%, #e2e8f0 100%);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        color: #334155;
+        font-size: 0.76rem;
+        font-weight: 600;
+        text-align: center;
+        padding: 0.4rem;
+    }
+    .capture-badge-acc {
+        display: inline-block;
+        font-size: 0.65rem;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: #991b1b;
+        background: #fee2e2;
+        border: 1px solid #fecaca;
+        border-radius: 5px;
+        padding: 0.08rem 0.42rem;
+    }
+    .capture-badge-other {
+        display: inline-block;
+        font-size: 0.65rem;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: #92400e;
+        background: #fef3c7;
+        border: 1px solid #fde68a;
+        border-radius: 5px;
+        padding: 0.08rem 0.42rem;
+    }
+    .verdict-banner-ok {
+        background: #f0fdf4;
+        border: 1px solid #bbf7d0;
+        border-left: 4px solid #16a34a;
+        border-radius: 9px;
+        padding: 0.62rem 0.85rem;
+        margin-bottom: 0.55rem;
+        color: #14532d;
+        font-size: 0.82rem;
+        line-height: 1.42;
+    }
+    .verdict-banner-none {
+        background: #f8fafc;
+        border: 1px solid #cbd5e1;
+        border-left: 4px solid #64748b;
+        border-radius: 9px;
+        padding: 0.62rem 0.85rem;
+        margin-bottom: 0.55rem;
+        color: #334155;
+        font-size: 0.82rem;
+        line-height: 1.42;
+    }
+    .telemetry-grid {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 0.45rem;
+        margin-top: 0.55rem;
+    }
+    .telemetry-cell {
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 8px;
+        padding: 0.45rem 0.6rem;
+    }
+    .telemetry-lbl {
+        font-size: 0.66rem;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: #64748b;
+        font-weight: 600;
+    }
+    .telemetry-val {
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 0.96rem;
+        font-weight: 700;
+        color: #0f172a;
+        margin-top: 0.12rem;
     }
 
     /* Horizontal CSS Probability Bars */
     .prob-bars {
         display: grid;
         grid-template-columns: repeat(3, 1fr);
-        gap: 0.48rem;
-        margin: 0.55rem 0 0.25rem 0;
+        gap: 0.42rem;
+        margin: 0.48rem 0 0.2rem 0;
     }
     .prob-bar-card {
         background: #f8fafc;
         border: 1px solid #e2e8f0;
         border-radius: 8px;
-        padding: 0.45rem 0.6rem;
+        padding: 0.4rem 0.55rem;
     }
     .prob-bar-card.active {
         background: #ffffff;
@@ -285,24 +406,24 @@ EDITORIAL_CSS = """
         display: flex;
         justify-content: space-between;
         align-items: baseline;
-        gap: 0.4rem;
-        margin-bottom: 0.28rem;
+        gap: 0.35rem;
+        margin-bottom: 0.24rem;
     }
     .prob-bar-lbl {
-        font-size: 0.68rem;
+        font-size: 0.66rem;
         font-weight: 700;
         color: #64748b;
         letter-spacing: 0.04em;
     }
     .prob-bar-pct {
         font-family: 'JetBrains Mono', monospace;
-        font-size: 0.88rem;
+        font-size: 0.84rem;
         font-weight: 700;
         color: #0f172a;
     }
     .prob-track {
         width: 100%;
-        height: 6px;
+        height: 5px;
         background: #e2e8f0;
         border-radius: 999px;
         overflow: hidden;
@@ -314,36 +435,36 @@ EDITORIAL_CSS = """
 
     /* Divergent XAI Tornado Bars */
     .xai-wrap {
-        margin-top: 0.55rem;
-        padding-top: 0.55rem;
+        margin-top: 0.48rem;
+        padding-top: 0.48rem;
         border-top: 1px solid #e2e8f0;
     }
     .xai-heading-row {
         display: flex;
         justify-content: space-between;
         align-items: baseline;
-        gap: 0.5rem;
-        margin-bottom: 0.42rem;
+        gap: 0.45rem;
+        margin-bottom: 0.35rem;
         flex-wrap: wrap;
     }
     .xai-heading {
-        font-size: 0.7rem;
+        font-size: 0.69rem;
         font-weight: 700;
         text-transform: uppercase;
         letter-spacing: 0.06em;
         color: #475569;
     }
     .xai-legend {
-        font-size: 0.68rem;
+        font-size: 0.67rem;
         color: #64748b;
     }
     .tornado-row {
         display: grid;
-        grid-template-columns: minmax(0, 1.35fr) 1.05fr 66px;
+        grid-template-columns: minmax(0, 1.35fr) 0.95fr 62px;
         align-items: center;
-        gap: 0.5rem;
-        padding: 0.28rem 0;
-        font-size: 0.77rem;
+        gap: 0.45rem;
+        padding: 0.22rem 0;
+        font-size: 0.75rem;
     }
     .tornado-lbl {
         color: #0f172a;
@@ -359,7 +480,7 @@ EDITORIAL_CSS = """
         position: relative;
         display: grid;
         grid-template-columns: 1fr 1fr;
-        height: 10px;
+        height: 9px;
         background: #f1f5f9;
         border: 1px solid #e2e8f0;
         border-radius: 999px;
@@ -395,7 +516,7 @@ EDITORIAL_CSS = """
     }
     .tornado-val {
         font-family: 'JetBrains Mono', monospace;
-        font-size: 0.72rem;
+        font-size: 0.71rem;
         font-weight: 700;
         text-align: right;
     }
@@ -405,28 +526,28 @@ EDITORIAL_CSS = """
         background: #f8fafc;
         border: 1px solid #e2e8f0;
         border-radius: 8px;
-        padding: 0.55rem 0.75rem;
-        margin-top: 0.55rem;
-        font-size: 0.78rem;
+        padding: 0.48rem 0.7rem;
+        margin-top: 0.48rem;
+        font-size: 0.76rem;
         color: #334155;
         display: flex;
         flex-wrap: wrap;
-        gap: 0.45rem 0.9rem;
+        gap: 0.35rem 0.85rem;
     }
     .ctx-tag {
         display: inline-flex;
         align-items: center;
-        gap: 0.28rem;
+        gap: 0.25rem;
     }
 
     div[data-testid="stMetricValue"] {
         font-family: 'JetBrains Mono', monospace !important;
-        font-size: 1.32rem !important;
+        font-size: 1.28rem !important;
         color: #0f172a !important;
         font-weight: 700 !important;
     }
     div[data-testid="stMetricLabel"] {
-        font-size: 0.76rem !important;
+        font-size: 0.75rem !important;
         color: #64748b !important;
     }
 </style>
@@ -435,6 +556,21 @@ EDITORIAL_CSS = """
 
 def inject_styles() -> None:
     st.markdown(EDITORIAL_CSS, unsafe_allow_html=True)
+
+
+def img_data_uri_html(
+    img_bytes: bytes,
+    height_px: int = 260,
+    fit: str = "cover",
+    alt: str = "Captura CCTV",
+) -> str:
+    """Render a JPEG/PNG byte buffer inside a fixed-height framed HTML <img>."""
+    b64 = base64.b64encode(img_bytes).decode("ascii")
+    return (
+        f'<img src="data:image/jpeg;base64,{b64}" alt="{html.escape(alt)}" '
+        f'style="width:100%;height:{int(height_px)}px;object-fit:{fit};'
+        'border-radius:8px;border:1px solid #e2e8f0;display:block;background:#0f172a;" />'
+    )
 
 
 def hero_banner_html(eyebrow: str, title: str, lead: str) -> str:
@@ -577,23 +713,24 @@ def explanation_chips_html(factors: list[dict[str, Any]] | None) -> str:
 
 
 def context_applied_html(ctx: dict[str, Any] | None) -> str:
-    """Render effective runtime weather + OSM road attributes injected by FastAPI."""
+    """Render humanized runtime weather + OSM road attributes injected by FastAPI."""
     if not ctx:
         return ""
     tags: list[str] = []
     w_src = ctx.get("weather_source")
     src_lbl = {
-        "feature_store": "PostgreSQL",
+        "feature_store": "Open-Meteo (DB)",
         "manual": "Manual",
-        "imputed": "Mediana",
+        "imputed": "Mediana histórica",
     }.get(str(w_src), "Automático")
 
     hour = ctx.get("hour")
-    slot = ctx.get("time_slot")
+    raw_slot = str(ctx.get("time_slot") or "")
+    slot_es = _SLOT_LABELS_ES.get(raw_slot, raw_slot.replace("_", " ").capitalize() or "-")
     if hour is not None:
         tags.append(
-            f'<span class="ctx-tag"><strong>Hora efectiva:</strong> {int(hour):02d}:00 UTC '
-            f"({html.escape(str(slot or '-'))})</span>"
+            f'<span class="ctx-tag"><strong>Franja:</strong> {int(hour):02d}:00 · '
+            f"{html.escape(slot_es)}</span>"
         )
 
     temp = ctx.get("temp_c")
@@ -611,15 +748,14 @@ def context_applied_html(ctx: dict[str, Any] | None) -> str:
             f'<span class="ctx-tag"><strong>Clima ({html.escape(src_lbl)}):</strong> '
             f"{html.escape(' · '.join(w_parts))}</span>"
         )
-    else:
-        tags.append(f'<span class="ctx-tag"><strong>Clima:</strong> {html.escape(src_lbl)}</span>')
 
-    hw = ctx.get("osm_highway")
+    raw_hw = str(ctx.get("osm_highway") or "").strip()
+    hw_es = _HIGHWAY_LABELS_ES.get(raw_hw, raw_hw)
     lanes = ctx.get("osm_lanes")
     spd = ctx.get("osm_maxspeed")
     osm_parts: list[str] = []
-    if hw:
-        osm_parts.append(str(hw))
+    if hw_es:
+        osm_parts.append(hw_es)
     if lanes is not None:
         osm_parts.append(f"{int(lanes)} carriles")
     if spd is not None:

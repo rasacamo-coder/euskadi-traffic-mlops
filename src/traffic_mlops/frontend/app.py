@@ -1,4 +1,4 @@
-"""Streamlit entrypoint with Top App Bar navigation for Euskadi Traffic MLOps."""
+"""Streamlit entrypoint with clean Top App Bar navigation for Euskadi Traffic MLOps."""
 
 from __future__ import annotations
 
@@ -6,11 +6,7 @@ import html
 
 import streamlit as st
 
-from traffic_mlops.frontend.api_client import (
-    call_api,
-    call_vision_api,
-    get_service_links,
-)
+from traffic_mlops.frontend.api_client import call_api, call_vision_api, get_service_links
 from traffic_mlops.frontend.styles import inject_styles, status_pill_html
 from traffic_mlops.frontend.views.home import render_home
 from traffic_mlops.frontend.views.live_traffic import render_live_traffic
@@ -18,10 +14,10 @@ from traffic_mlops.frontend.views.monitoring import render_monitoring
 from traffic_mlops.frontend.views.simulator import render_simulator
 
 PAGES = [
-    "Resumen",
+    "Inicio",
     "Centro de Control",
-    "Simulador What-If",
-    "Observabilidad MLOps",
+    "Monitorización (Grafana & Evidently)",
+    "Simulador",
 ]
 
 _BRAND_SVG = """
@@ -125,11 +121,11 @@ selected_page = (
 st.session_state["active_page"] = selected_page
 st.markdown("<div style='height:0.35rem'></div>", unsafe_allow_html=True)
 
-if selected_page == "Resumen":
-    render_home(model_info)
+if selected_page == "Inicio":
+    render_home(model_info, vision_health if isinstance(vision_health, dict) else {})
 elif selected_page == "Centro de Control":
     render_live_traffic(model_info)
-elif selected_page == "Simulador What-If":
-    render_simulator()
-else:
+elif selected_page == "Monitorización (Grafana & Evidently)":
     render_monitoring(model_info)
+else:
+    render_simulator()
