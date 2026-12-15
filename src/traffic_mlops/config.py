@@ -39,9 +39,24 @@ class Settings(BaseSettings):
     # Serving & External APIs
     api_base_url: str = "http://localhost:8000"
     vision_api_url: str = "http://localhost:8001"
+    reload_api_token: str = ""
+    cors_origins: str = "http://localhost:8501,http://127.0.0.1:8501"
     euskadi_traffic_api_url: str = "https://api.euskadi.eus/traffic/v1.0"
     open_meteo_archive_url: str = "https://archive-api.open-meteo.com/v1/archive"
     open_meteo_forecast_url: str = "https://api.open-meteo.com/v1/forecast"
+
+    # Public browser URLs exposed in UI chips
+    public_mlflow_url: str = "http://localhost:5000"
+    public_airflow_url: str = "http://localhost:8080"
+    public_minio_url: str = "http://localhost:9001"
+    public_grafana_url: str = "http://localhost:3000"
+    public_api_docs_url: str = "http://localhost:8000/docs"
+    public_vision_docs_url: str = "http://localhost:8001/docs"
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        origins = [item.strip() for item in self.cors_origins.split(",") if item.strip()]
+        return origins or ["http://localhost:8501"]
 
     @property
     def dw_sqlalchemy_url(self) -> str:

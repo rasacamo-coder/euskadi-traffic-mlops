@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 @dag(
     dag_id="01_ingest_traffic_euskadi",
     description="Ingest Open Data Euskadi traffic incidences into MinIO (raw) and PostgreSQL (DW).",
-    schedule="@daily",
+    schedule="0 1 * * *",
     start_date=datetime(2026, 1, 1),
     catchup=False,
     max_active_runs=1,

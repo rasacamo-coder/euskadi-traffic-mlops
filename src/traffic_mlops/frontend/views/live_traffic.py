@@ -1,4 +1,4 @@
-"""View 1: Live Traffic Map with Camera Pins, Probability Inspector & Side-by-Side YOLO."""
+"""View 1: Live Traffic Map with layered camera pins, halo markers, XAI factors & YOLOv8n."""
 
 from __future__ import annotations
 
@@ -15,18 +15,21 @@ from traffic_mlops.frontend.api_client import (
     fetch_active_cameras,
     fetch_and_score_live_incidences,
     fetch_camera_analysis_by_id,
+    fetch_incidence_explanation,
     fetch_nearest_camera_analysis,
 )
 from traffic_mlops.frontend.styles import (
     SEVERITY_COLORS,
     apply_clean_plotly_layout,
+    explanation_chips_html,
     kpi_card_html,
+    probability_bars_html,
     severity_badge_html,
 )
 
 ROUTINE_TYPES = {"Puertos de montaña", "Vialidad invernal tramos"}
 SCOPE_OPTIONS = [
-    "Imprevistos reales (Accidente / Seguridad vial / Meteorologia)",
+    "Imprevistos (Accidente / Seguridad / Clima)",
     "Incluir obras planificadas",
     "Todo (incluye puertos y vialidad invernal)",
 ]
@@ -76,12 +79,12 @@ def _pick_default_inc_key(geo: pd.DataFrame) -> str:
 
 
 def _render_visual_inspector(row: pd.Series) -> None:
-    st.markdown("##### Verificacion visual (API YOLO bajo demanda)")
+    st.markdown("##### Verificación visual (API YOLO bajo demanda)")
     override_cam_id = st.session_state.get("selected_cam_override")
 
     c_rad, c_btn = st.columns([1.4, 1])
     radius_km = c_rad.selectbox(
-        "Radio de camara",
+        "Radio de búsqueda CCTV",
         [2.0, 3.0, 5.0, 10.0],
         index=1,
         format_func=lambda v: f"{v:.0f} km",
@@ -92,11 +95,11 @@ def _render_visual_inspector(row: pd.Series) -> None:
 
     if override_cam_id:
         c_back, _ = st.columns([1.6, 1])
-        if c_back.button("Volver a camara cercana de la incidencia", width="stretch"):
+        if c_back.button("Volver a cámara cercana de la incidencia", width="stretch"):
             st.session_state["selected_cam_override"] = None
             st.rerun()
 
-        with st.spinner(f"Analizando camara {override_cam_id} con YOLOv8n..."):
+        with st.spinner(f"Analizando cámara {override_cam_id} con YOLOv8n..."):
             ok_cam, cam_data = fetch_camera_analysis_by_id(str(override_cam_id))
     else:
         lat = row.get("lat")
@@ -104,21 +107,21 @@ def _render_visual_inspector(row: pd.Series) -> None:
         if lat is None or lon is None or pd.isna(lat) or pd.isna(lon):
             st.info(
                 "Esta incidencia no incluye coordenadas GPS. "
-                "Puedes clicar cualquier icono de camara en el mapa para verla en directo."
+                "Puedes clicar cualquier punto de cámara en el mapa para verla en directo."
             )
             return
-        with st.spinner("Consultando camara cercana y detecciones YOLO..."):
+        with st.spinner("Consultando cámara cercana y detecciones YOLOv8n..."):
             ok_cam, cam_data = fetch_nearest_camera_analysis(
                 float(lat), float(lon), max_km=float(radius_km)
             )
 
     if not ok_cam or not isinstance(cam_data, dict):
-        st.warning("Servicio de vision YOLO (:8001) no disponible en este instante.")
+        st.warning("Servicio de visión YOLO (:8001) no disponible en este instante.")
         return
 
     if not cam_data.get("found"):
         reason = cam_data.get("reason") or (
-            f"Sin camara publica con imagen activa a menos de {radius_km:.0f} km."
+            f"Sin cámara pública con imagen activa a menos de {radius_km:.0f} km."
         )
         st.info(reason)
         return
@@ -128,20 +131,20 @@ def _render_visual_inspector(row: pd.Series) -> None:
     cam_name = cam_data.get("camera_name") or cam_data.get("camera_id")
     dist_km = cam_data.get("distance_km")
     dist_txt = (
-        "Seleccion directa en el mapa"
+        "Selección directa en el mapa"
         if override_cam_id
         else f"a <strong>{dist_km} km</strong> de la incidencia"
     )
 
     st.markdown(
         f"""
-        <div class="section-card" style="padding:0.75rem 0.9rem;margin-bottom:0.55rem;">
+        <div class="section-card" style="padding:0.75rem 0.95rem;margin-bottom:0.55rem;">
           <div style="font-weight:700;color:#0f172a;font-size:0.9rem;">{cam_name}</div>
           <div style="color:#475569;font-size:0.8rem;margin-top:0.15rem;">
             {cam_data.get("road", "-")} · {cam_data.get("province", "-")} · {dist_txt}
           </div>
           <div style="color:#0f172a;font-size:0.82rem;margin-top:0.35rem;">
-            Trafico visual: <strong>{labels.get("trafico", "-")}</strong>
+            Tráfico visual: <strong>{labels.get("trafico", "-")}</strong>
             &nbsp;|&nbsp; Luz: {labels.get("luz", "-")}
             &nbsp;|&nbsp; Visibilidad: {labels.get("visibilidad", "-")}
           </div>
@@ -151,7 +154,7 @@ def _render_visual_inspector(row: pd.Series) -> None:
     )
 
     m1, m2, m3 = st.columns(3)
-    m1.metric("Vehiculos", int(yolo.get("vehicle_count") or 0))
+    m1.metric("Vehículos", int(yolo.get("vehicle_count") or 0))
     m2.metric("Coches", int(yolo.get("cars") or 0))
     m3.metric("Pesados", int(yolo.get("heavy_vehicles") or 0))
 
@@ -161,7 +164,7 @@ def _render_visual_inspector(row: pd.Series) -> None:
         col_orig, col_yolo = st.columns(2)
         with col_orig:
             if orig_b64:
-                st.caption("Foto original")
+                st.caption("Captura original CCTV")
                 st.image(base64.b64decode(orig_b64), width="stretch")
         with col_yolo:
             if yolo_b64:
@@ -170,8 +173,63 @@ def _render_visual_inspector(row: pd.Series) -> None:
                 st.image(base64.b64decode(yolo_b64), width="stretch")
 
 
-def _build_map_figure(geo: pd.DataFrame, cams_df: pd.DataFrame, show_cameras: bool) -> go.Figure:
+def _build_map_figure(
+    geo: pd.DataFrame,
+    cams_df: pd.DataFrame,
+    show_cameras: bool,
+    selected_inc_key: str | None = None,
+) -> go.Figure:
     fig = go.Figure()
+
+    # Layer 1 (underneath): subtle translucent camera context markers
+    if show_cameras and not cams_df.empty:
+        cam_custom = [f"cam:{cid}" for cid in cams_df["camera_id"].tolist()]
+        cam_hover = [
+            f"<b>Cámara CCTV: {r['camera_name']}</b><br>"
+            f"Vía: {r['road']} · Provincia: {r['province']}<br>"
+            f"Clic para analizar con YOLOv8n"
+            for _, r in cams_df.iterrows()
+        ]
+        fig.add_trace(
+            go.Scattermap(
+                lat=cams_df["latitude"],
+                lon=cams_df["longitude"],
+                mode="markers",
+                name=f"Cámaras CCTV ({len(cams_df)})",
+                marker={"size": 7, "color": "#0284c7", "opacity": 0.45},
+                customdata=cam_custom,
+                hovertext=cam_hover,
+                hoverinfo="text",
+            )
+        )
+
+    # Layer 2: active selection halo ring
+    if selected_inc_key and not geo.empty:
+        sel_pt = geo[geo["inc_key"] == selected_inc_key]
+        if not sel_pt.empty:
+            fig.add_trace(
+                go.Scattermap(
+                    lat=sel_pt["lat"],
+                    lon=sel_pt["lon"],
+                    mode="markers",
+                    marker={"size": 24, "color": "rgba(37, 99, 235, 0.26)"},
+                    hoverinfo="skip",
+                    showlegend=False,
+                )
+            )
+
+    # Layer 3 (on top): crisp white halo + vivid incidence markers per severity
+    if not geo.empty:
+        fig.add_trace(
+            go.Scattermap(
+                lat=geo["lat"],
+                lon=geo["lon"],
+                mode="markers",
+                marker={"size": 17, "color": "#ffffff", "opacity": 0.9},
+                hoverinfo="skip",
+                showlegend=False,
+            )
+        )
 
     for sev in ["BAJA", "MEDIA", "ALTA"]:
         sub = geo[geo["Prediccion"] == sev]
@@ -191,33 +249,9 @@ def _build_map_figure(geo: pd.DataFrame, cams_df: pd.DataFrame, show_cameras: bo
                 lon=sub["lon"],
                 mode="markers",
                 name=f"Incidencia {sev}",
-                marker={"size": 12, "color": SEVERITY_COLORS[sev], "opacity": 0.92},
+                marker={"size": 12, "color": SEVERITY_COLORS[sev], "opacity": 0.96},
                 customdata=custom,
                 hovertext=hover,
-                hoverinfo="text",
-            )
-        )
-
-    if show_cameras and not cams_df.empty:
-        cam_custom = [f"cam:{cid}" for cid in cams_df["camera_id"].tolist()]
-        cam_hover = [
-            f"<b>Camara: {r['camera_name']}</b><br>"
-            f"Via: {r['road']} · Provincia: {r['province']}<br>"
-            f"Clic para analizar con YOLOv8n"
-            for _, r in cams_df.iterrows()
-        ]
-        fig.add_trace(
-            go.Scattermap(
-                lat=cams_df["latitude"],
-                lon=cams_df["longitude"],
-                mode="markers+text",
-                name=f"Camaras ({len(cams_df)})",
-                marker={"size": 17, "color": "#1e293b", "opacity": 0.85},
-                text=["📷"] * len(cams_df),
-                textposition="middle center",
-                textfont={"size": 10},
-                customdata=cam_custom,
-                hovertext=cam_hover,
                 hoverinfo="text",
             )
         )
@@ -229,32 +263,34 @@ def _build_map_figure(geo: pd.DataFrame, cams_df: pd.DataFrame, show_cameras: bo
             "zoom": 8.05,
         }
     )
-    apply_clean_plotly_layout(fig, height=480, legend_below=True)
+    apply_clean_plotly_layout(fig, height=500, legend_below=True)
     return fig
 
 
 def render_live_traffic(model_info: dict[str, Any]) -> None:
-    """Render live Open Data Euskadi map, camera pins, inspector, and comparison table."""
+    """Render live Open Data Euskadi map, camera pins, XAI inspector, and comparison table."""
+    _ = model_info
     df, err = fetch_and_score_live_incidences(max_pages=15)
     if err:
         st.error(err)
         return
     if df.empty:
-        st.info("Open Data Euskadi no devolvio incidencias activas en este instante.")
+        st.info("Open Data Euskadi no devolvió incidencias activas en este instante.")
         return
 
-    # Compact filter bar
-    f1, f2, f3, f4, f5 = st.columns([0.95, 1.85, 1.35, 1.15, 0.7])
+    # Balanced filter bar without clipped checkbox labels
+    f1, f2, f3, f4, f5 = st.columns([0.9, 1.75, 1.35, 1.05, 0.75])
     provs = ["Todas"] + sorted(df["Provincia"].dropna().unique().tolist())
     sel_prov = f1.selectbox("Provincia", provs)
     sel_scope = f2.selectbox("Alcance", SCOPE_OPTIONS)
     sel_focus = f3.selectbox("Foco", FOCUS_OPTIONS)
-    show_cameras = f4.checkbox("Mostrar camaras en el mapa", value=True)
-    if f5.button("Actualizar", width="stretch"):
+    show_cameras = f4.checkbox("Mostrar cámaras", value=True)
+    if f5.button("Refrescar", width="stretch"):
         fetch_and_score_live_incidences.clear()
         fetch_active_cameras.clear()
         fetch_nearest_camera_analysis.clear()
         fetch_camera_analysis_by_id.clear()
+        fetch_incidence_explanation.clear()
         st.rerun()
 
     filtered = df.copy()
@@ -294,7 +330,7 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
     )
     k2.markdown(
         kpi_card_html(
-            "Avisos nuevos sin nivel oficial",
+            "Avisos sin nivel oficial",
             str(unlabeled_n),
             f"{(unlabeled_n / total_n * 100):.0f}% del filtro actual" if total_n else "0%",
         ),
@@ -318,25 +354,35 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
     )
 
     if filtered.empty and cams_df.empty:
-        st.info("No hay incidencias ni camaras que coincidan con los filtros seleccionados.")
+        st.info("No hay incidencias ni cámaras que coincidan con los filtros seleccionados.")
         return
 
     if filtered.empty:
         st.info(
             "Sin incidencias imprevistas activas con los filtros actuales; cambia 'Alcance' "
-            "para revisar obras planificadas o clica cualquier camara en el mapa."
+            "para revisar obras planificadas o clica cualquier cámara en el mapa."
         )
 
     geo = filtered.dropna(subset=["lat", "lon"]).reset_index(drop=True)
+    inspect_df = geo if not geo.empty else filtered
 
-    # Main interactive workspace: map (incidences + camera pins) + right inspector
-    col_map, col_inspector = st.columns([1.25, 1])
+    keys_list = inspect_df["inc_key"].tolist()
+    if keys_list and st.session_state.get("inc_selector") not in keys_list:
+        st.session_state["inc_selector"] = _pick_default_inc_key(inspect_df)
+
+    # Main interactive workspace: map (underneath cameras + top halo incidences) + right inspector
+    col_map, col_inspector = st.columns([1.22, 1])
     with col_map:
-        st.markdown("#### Mapa de incidencias y camaras activas")
+        st.markdown("#### Mapa de incidencias y cámaras activas")
         if geo.empty and cams_df.empty:
             st.info("Ninguna de las incidencias filtradas incluye coordenadas GPS.")
         else:
-            fig_map = _build_map_figure(geo, cams_df, show_cameras=show_cameras)
+            fig_map = _build_map_figure(
+                geo,
+                cams_df,
+                show_cameras=show_cameras,
+                selected_inc_key=st.session_state.get("inc_selector"),
+            )
             event = st.plotly_chart(
                 fig_map,
                 key="live_inc_map",
@@ -345,8 +391,8 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
                 width="stretch",
             )
             st.caption(
-                "Haz clic en cualquier incidencia (punto de color) o camara (icono negro) "
-                "para inspeccionar probabilidades y detecciones YOLOv8n en directo."
+                "Haz clic en una incidencia (punto con halo blanco) o en una cámara azul "
+                "para inspeccionar factores XAI y detecciones YOLOv8n."
             )
 
             clicked_token = _extract_clicked_token(event)
@@ -357,24 +403,21 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
                     if inc_k in set(geo["inc_key"].tolist()):
                         st.session_state["inc_selector"] = inc_k
                         st.session_state["selected_cam_override"] = None
+                        st.rerun()
                 elif clicked_token.startswith("cam:"):
                     cam_id = clicked_token.split("cam:", 1)[1]
                     st.session_state["selected_cam_override"] = cam_id
+                    st.rerun()
 
     with col_inspector:
-        st.markdown("#### Inspector de incidencia y verificacion visual")
-        inspect_df = geo if not geo.empty else filtered
+        st.markdown("#### Inspector predictivo y verificación visual")
         if inspect_df.empty:
             override_cam_id = st.session_state.get("selected_cam_override")
             if override_cam_id:
                 _render_visual_inspector(pd.Series({"lat": None, "lon": None}))
             else:
-                st.info("Clica una camara en el mapa o amplia 'Alcance' para inspeccionar avisos.")
+                st.info("Clica una cámara en el mapa o amplía 'Alcance' para inspeccionar avisos.")
             return
-
-        keys_list = inspect_df["inc_key"].tolist()
-        if st.session_state.get("inc_selector") not in keys_list:
-            st.session_state["inc_selector"] = _pick_default_inc_key(inspect_df)
 
         labels_by_key = {
             str(r["inc_key"]): (
@@ -393,14 +436,26 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
 
         if str(sel_row["Tipo"]) in ROUTINE_TYPES:
             st.warning(
-                "Aviso fuera de distribucion del modelo: el clasificador excluye "
+                "Aviso fuera de distribución del modelo: el clasificador excluye "
                 "'Puertos de montaña' y 'Vialidad invernal' del entrenamiento, por lo que "
-                "su prediccion en este tipo no esta calibrada."
+                "su predicción en este tipo no está calibrada."
             )
 
         conf_pct = float(sel_row["Confianza (%)"])
         clue = _clarity_cue(conf_pct)
         pred_sev = str(sel_row["Prediccion"])
+
+        xai_factors = fetch_incidence_explanation(
+            str(sel_row["inc_key"]),
+            str(sel_row["payload_json"]),
+        )
+        bars_html = probability_bars_html(
+            float(sel_row["prob_baja"]),
+            float(sel_row["prob_media"]),
+            float(sel_row["prob_alta"]),
+            pred_sev,
+        )
+        xai_html = explanation_chips_html(xai_factors)
 
         st.markdown(
             f"""
@@ -408,7 +463,7 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
               <div style="display:flex;justify-content:space-between;align-items:center;
                           gap:0.5rem;flex-wrap:wrap;">
                 <div>
-                  <span style="font-size:1.05rem;font-weight:700;color:#0f172a;">
+                  <span style="font-size:1.06rem;font-weight:700;color:#0f172a;">
                     {sel_row["Carretera"]}
                   </span>
                   <span style="color:#64748b;font-size:0.84rem;">
@@ -423,20 +478,8 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
                 Nivel oficial: <strong>{sel_row["Nivel oficial"]}</strong> ·
                 Confianza del modelo: <strong>{conf_pct:.1f}%</strong> ({clue})
               </div>
-              <div class="prob-grid">
-                <div class="prob-cell">
-                  <div class="prob-cell-label">BAJA</div>
-                  <div class="prob-cell-val">{float(sel_row["prob_baja"]):.1f}%</div>
-                </div>
-                <div class="prob-cell">
-                  <div class="prob-cell-label">MEDIA</div>
-                  <div class="prob-cell-val">{float(sel_row["prob_media"]):.1f}%</div>
-                </div>
-                <div class="prob-cell">
-                  <div class="prob-cell-label">ALTA</div>
-                  <div class="prob-cell-val">{float(sel_row["prob_alta"]):.1f}%</div>
-                </div>
-              </div>
+              {bars_html}
+              {xai_html}
             </div>
             """,
             unsafe_allow_html=True,
@@ -461,7 +504,7 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
             y="Incidencias",
             color="Severidad",
             color_discrete_map=SEVERITY_COLORS,
-            title="Distribucion de severidad predicha",
+            title="Distribución de severidad predicha",
         )
         apply_clean_plotly_layout(fig_sev, height=230, legend_below=False)
         fig_sev.update_layout(showlegend=False)

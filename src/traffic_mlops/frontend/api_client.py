@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date
 from typing import Any
 
@@ -24,6 +25,22 @@ from traffic_mlops.ingestion.api_client import EuskadiTrafficClient
 settings = get_settings()
 API_URL = settings.api_base_url.rstrip("/")
 VISION_API_URL = settings.vision_api_url.rstrip("/")
+
+
+def get_service_links() -> list[tuple[str, str, str]]:
+    """Return ordered (label, port_badge, url) tuples configured for browser navigation."""
+    return [
+        ("MLflow Registry", ":5000", settings.public_mlflow_url),
+        ("Apache Airflow", ":8080", settings.public_airflow_url),
+        ("FastAPI Swagger", ":8000", settings.public_api_docs_url),
+        ("Vision API YOLO", ":8001", settings.public_vision_docs_url),
+        (
+            "Grafana Drift",
+            ":3000",
+            f"{settings.public_grafana_url.rstrip('/')}/d/euskadi-traffic-mlops",
+        ),
+        ("MinIO Console", ":9001", settings.public_minio_url),
+    ]
 
 
 def _call_json_service(
@@ -111,22 +128,22 @@ def fetch_and_score_live_incidences(max_pages: int = 15) -> tuple[pd.DataFrame, 
         pk_val = item.get("pkStart")
         inc_id = str(item.get("incidenceId") or idx)
         inc_type = normalize_incidence_type(item.get("incidenceType"))
-        batch_payload.append(
-            {
-                "incidence_type": inc_type,
-                "cause": str(item.get("cause") or "Desconocida"),
-                "province": prov,
-                "road": road_val,
-                "city_town": item.get("cityTown"),
-                "direction": item.get("direction") or "DESCONOCIDO",
-                "latitude": None if pd.isna(lat) else float(lat),
-                "longitude": None if pd.isna(lon) else float(lon),
-                "pk_start": float(pk_val) if pk_val else None,
-                "pk_end": float(item["pkEnd"]) if item.get("pkEnd") else None,
-                "start_date": item.get("startDate"),
-                "request_source": "streamlit_live",
-            }
-        )
+        api_item = {
+            "incidence_type": inc_type,
+            "cause": str(item.get("cause") or "Desconocida"),
+            "province": prov,
+            "road": road_val,
+            "city_town": item.get("cityTown"),
+            "direction": item.get("direction") or "DESCONOCIDO",
+            "latitude": None if pd.isna(lat) else float(lat),
+            "longitude": None if pd.isna(lon) else float(lon),
+            "pk_start": float(pk_val) if pk_val else None,
+            "pk_end": float(item["pkEnd"]) if item.get("pkEnd") else None,
+            "start_date": item.get("startDate"),
+            "request_source": "streamlit_live",
+            "include_explanation": False,
+        }
+        batch_payload.append(api_item)
         display_rows.append(
             {
                 "inc_key": f"{inc_id}_{idx}_{road_val}_{prov}",
@@ -142,6 +159,7 @@ def fetch_and_score_live_incidences(max_pages: int = 15) -> tuple[pd.DataFrame, 
                 "Oficial": official_sev,
                 "lat": None if pd.isna(lat) else float(lat),
                 "lon": None if pd.isna(lon) else float(lon),
+                "payload_json": json.dumps(api_item, sort_keys=True),
             }
         )
 
@@ -170,6 +188,22 @@ def fetch_and_score_live_incidences(max_pages: int = 15) -> tuple[pd.DataFrame, 
             row["Estado"] = "Difiere"
 
     return pd.DataFrame(display_rows), None
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def fetch_incidence_explanation(inc_key: str, payload_json: str) -> list[dict[str, Any]]:
+    """Fetch local XAI factors for the single selected incidence on demand."""
+    _ = inc_key
+    try:
+        payload = json.loads(payload_json)
+    except Exception:
+        return []
+    payload["include_explanation"] = True
+    payload["request_source"] = "streamlit_inspector"
+    ok, resp = call_api("/predict", method="POST", payload=payload, timeout=15)
+    if not ok or not isinstance(resp, dict):
+        return []
+    return list(resp.get("explanation") or [])
 
 
 @st.cache_data(ttl=90, show_spinner=False)
@@ -226,7 +260,8 @@ def load_monitoring_snapshot() -> dict[str, Any]:
                        reference_window || ' / ' || current_window AS comparativa,
                        dataset_drift AS drift,
                        ROUND((drift_share * 100)::numeric, 1) AS drift_pct,
-                       n_drifted_columns || '/' || n_total_columns AS columnas
+                       n_drifted_columns || '/' || n_total_columns AS columnas,
+                       ROUND(prediction_drift::numeric, 3) AS drift_pred
                 FROM monitoring.drift_metrics
                 ORDER BY run_at DESC
                 LIMIT 8

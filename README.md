@@ -3,29 +3,39 @@
 [![CI — Lint, Tests & Docker Validation](https://github.com/rasacamo-coder/euskadi-traffic-mlops/actions/workflows/ci.yml/badge.svg)](https://github.com/rasacamo-coder/euskadi-traffic-mlops/actions/workflows/ci.yml)
 [![CD — Build, Smoke Test & Publish Images (GHCR)](https://github.com/rasacamo-coder/euskadi-traffic-mlops/actions/workflows/cd.yml/badge.svg)](https://github.com/rasacamo-coder/euskadi-traffic-mlops/actions/workflows/cd.yml)
 
-Plataforma MLOps *end-to-end* construida sobre datos reales de la **API REST de Tráfico de Open Data Euskadi** (`https://api.euskadi.eus/traffic/v1.0/incidences`) enriquecidos con meteorología horaria provincial de **Open-Meteo** para predecir en tiempo real el **nivel de severidad/afectación vial** (`BAJA`, `MEDIA`, `ALTA`) en carreteras del País Vasco, acompañada de un microservicio independiente de **visión por computador (YOLOv8n)** para inspeccionar en directo las 248 cámaras públicas activas de Euskadi.
+Plataforma MLOps *end-to-end* para el **triaje predictivo de severidad vial** (`BAJA`, `MEDIA`, `ALTA`) sobre incidencias reales publicadas por **Open Data Euskadi**, enriquecida con meteorología horaria provincial de **Open-Meteo**, **explicabilidad local y global (XAI)** en cada predicción y verificación visual *Human-in-the-Loop* bajo demanda con **YOLOv8n** sobre 248 cámaras CCTV activas de Araba, Bizkaia y Gipuzkoa.
 
-> **Guía de lectura rápida:** Si quieres entender toda la plataforma sin tecnicismos innecesarios ni rodeos, consulta la guía ilustrada [docs/GUIA_PASO_A_PASO.md](docs/GUIA_PASO_A_PASO.md).
+![Demostración interactiva de Euskadi Traffic MLOps](docs/screenshots/demo_showcase.gif)
+
+---
+
+## El Problema: Triaje con Información Incompleta y Verificación Visual
+
+Cuando un accidente, avería o fenómeno meteorológico entra en el feed de **Open Data Euskadi**, la ficha inicial suele incluir vía, tipo, causa preliminar y coordenadas, pero con frecuencia **llega sin `incidenceLevel` asignado**. Sin embargo, con solo esos campos tabulares existe un techo físico de predictibilidad: un aviso de accidente en la `A-8` no indica cuántos carriles están cortados.
+
+Para resolverlo sin depender de heurísticas opacas, la plataforma combina tres capas complementarias:
+
+1. **Triaje probabilístico calibrado (`:8000`)**: clasifica el riesgo en `BAJA`, `MEDIA` y `ALTA` usando 18 variables estructurales/temporales + 6 variables meteorológicas horarias de Open-Meteo, sirviendo probabilidades e incertidumbre por caso.
+2. **Explicabilidad contrafactual (XAI)**: cada respuesta `POST /predict` calcula contribuciones locales en puntos porcentuales (`pp`) mediante oclusión vectorizada por grupos semánticos de variables, y `GET /model-info` expone la importancia global del `@champion` activo.
+3. **Inspección visual desacoplada (`:8001`)**: al seleccionar una incidencia o cámara en el mapa, el microservicio `services/vision_api` consulta la cámara CCTV activa más cercana y ejecuta **YOLOv8n ONNX en dos pasadas** (escena completa + ROI inferior de calzada) para verificar en directo vehículos, pesados y visibilidad sin acoplar librerías de visión al modelo tabular.
 
 ---
 
 ## Criterio Oficial de Severidad (`BAJA` / `MEDIA` / `ALTA`) y Fuentes Verificables
 
-La variable objetivo proviene del campo oficial **`incidenceLevel`** publicado por el **Centro de Gestión de Tráfico de Euskadi (CGTE — *Trafikoa*, Departamento de Seguridad del Gobierno Vasco)** junto con Diputaciones Forales y Ayuntamientos, siguiendo la escala estándar de niveles de circulación por colores (Trafikoa / DGT / DATEX II):
+La variable objetivo deriva del campo oficial **`incidenceLevel`** publicado por el **Centro de Gestión de Tráfico de Euskadi (CGTE — *Trafikoa*, Departamento de Seguridad del Gobierno Vasco)** junto con Diputaciones Forales y Ayuntamientos (escala Trafikoa / DGT / DATEX II):
 
-| Clase en el modelo | Niveles oficiales (`incidenceLevel`) | Criterio oficial en carretera |
+| Clase | Niveles oficiales (`incidenceLevel`) | Criterio operativo en carretera |
 | :---: | :--- | :--- |
-| **`BAJA`** | `Blanco`, `Verde` *(o puerto `Abierto`)* | Circulación fluida o aviso informativo sin restricciones relevantes (p. ej., avería en arcén u obras señalizadas sin retención). |
-| **`MEDIA`** | `Amarillo` *(o `Precaución` / `Cadenas`)* | Circulación condicionada o irregular: retenciones puntuales, estrechamiento o corte parcial de carriles o restricciones a vehículos pesados. |
-| **`ALTA`** | `Rojo`, `Negro` *(o `Cerrado` / `Cortado`)* | Circulación muy difícil, retenciones prolongadas, uso obligatorio de cadenas o **corte total** de la vía por accidente grave o temporal extremo. |
+| **`BAJA`** | `Blanco`, `Verde` *(o puerto `Abierto`)* | Circulación fluida o aviso informativo sin retenciones relevantes. |
+| **`MEDIA`** | `Amarillo` *(o `Precaución` / `Cadenas`)* | Circulación condicionada, retención puntual o corte parcial de carril. |
+| **`ALTA`** | `Rojo`, `Negro` *(o `Cerrado` / `Cortado`)* | Retención prolongada, cadenas obligatorias o corte total de la vía. |
 
-> **Alcance de las variables del modelo:** Combina 18 variables estructurales y temporales de la ficha de incidencia (incluyendo estacionalidad anual cíclica `day_of_year_sin` / `day_of_year_cos`) con 6 variables meteorológicas horarias de Open-Meteo (`temp_c`, `precip_mm`, `precip_3h_mm`, `wind_gust_kmh`, `is_freezing_risk`, `is_heavy_rain`), con ~99,7 % de cobertura histórica y en vivo en Araba, Bizkaia y Gipuzkoa.
-
-**Fuentes oficiales verificables:**
+**Fuentes oficiales:**
 - Portal oficial de Tráfico del Gobierno Vasco (*Trafikoa*): https://www.trafikoa.eus
-- Especificación oficial de la API REST de Tráfico (*Open Data Euskadi*): https://opendata.euskadi.eus/api-traffic/?api=traffic
-- Criterios oficiales de niveles de circulación por colores (*Dirección General de Tráfico*): https://www.dgt.es/conoce-el-estado-del-trafico/recomendaciones-de-trafico/
-- API de archivo y previsión horaria meteorológica (*Open-Meteo*): https://open-meteo.com/
+- Especificación REST de Tráfico (*Open Data Euskadi*): https://opendata.euskadi.eus/api-traffic/?api=traffic
+- Criterios oficiales de niveles de circulación (*DGT*): https://www.dgt.es/conoce-el-estado-del-trafico/recomendaciones-de-trafico/
+- Archivo y predicción meteorológica horaria (*Open-Meteo*): https://open-meteo.com/
 
 ---
 
@@ -33,162 +43,192 @@ La variable objetivo proviene del campo oficial **`incidenceLevel`** publicado p
 
 ```mermaid
 flowchart LR
-    API["Open Data Euskadi API\n(/incidences y /cameras)"] --> AF["Apache Airflow\n(3 DAGs: Ingesta, Train, Drift)"]
-    MET["Open-Meteo API\n(Clima horario por provincia)"] --> AF
+    API["Open Data Euskadi API (/incidences y /cameras)"] --> AF["Apache Airflow (3 DAGs escalonados UTC)"]
+    MET["Open-Meteo API (Clima horario provincial)"] --> AF
 
     subgraph Storage["Almacenamiento (Docker Compose)"]
-        MINIO["MinIO (Data Lake S3)\nraw-traffic | mlflow-artifacts | evidently-reports"]
-        PG["PostgreSQL 16 (Multi-DB)\ntraffic_dw | mlflow | airflow"]
+        MINIO["MinIO S3 (raw-traffic, mlflow-artifacts, evidently-reports)"]
+        PG["PostgreSQL 16 (traffic_dw, mlflow, airflow)"]
     end
 
     AF -->|"JSON crudo diario"| MINIO
-    AF -->|"Upsert limpio (dw.traffic_incidences + dw.weather_observations)"| PG
-    AF -->|"Walk-Forward CV + 3-Rule Gate"| MLF["MLflow Tracking\n& Model Registry"]
-    MLF -->|"Metadatos y métricas"| PG
-    MLF -->|"Artefactos y modelos"| MINIO
+    AF -->|"Upsert limpio + clima horario"| PG
+    AF -->|"Walk-Forward CV + Gate 3 reglas"| MLF["MLflow Tracking y Model Registry"]
+    MLF -->|"Metadatos"| PG
+    MLF -->|"Artefactos"| MINIO
 
-    MLF -->|"Carga modelo @champion"| FAPI["FastAPI Core (:8000)\n/predict /predict/batch /reload-model"]
-    VAPI["Vision API YOLOv8n (:8001)\n248 cámaras activas (Araba/Bizkaia/Gipuzkoa)"] -.->|"Inspección bajo demanda"| ST
-    ST["Streamlit (:8501)\nInicio | Mapa en vivo | Simulador | Monitorizacion"] <-->|"HTTP JSON"| FAPI
+    MLF -->|"Promoción @champion + POST /reload-model"| FAPI["FastAPI Core (:8000) /predict + XAI"]
+    VAPI["Vision API YOLOv8n (:8001) 248 cámaras CCTV"] -.->|"Inspección bajo demanda"| ST["Streamlit (:8501) Control Room"]
+    ST <-->|"HTTP JSON"| FAPI
     FAPI -->|"Logs de inferencia y latencia"| PG
 
-    AF -->|"Data Drift"| EV["Evidently"]
-    PG -->|"Referencia vs Actual"| EV
+    AF -->|"Evidently Drift + JSD Predicciones"| EV["Evidently"]
+    PG -->|"Ventanas por raw_date + prediction_logs"| EV
     EV -->|"Reportes HTML"| MINIO
-    EV -->|"Métricas temporales"| PG
-    PG -->|"Dashboard aprovisionado"| GRAF["Grafana (:3000)\n(Embebido en Streamlit)"]
+    EV -->|"dataset_drift y prediction_drift"| PG
+    PG -->|"Dashboard aprovisionado"| GRAF["Grafana (:3000) Embebido en Streamlit"]
 
-    GH["GitHub Actions (CI/CD)\nRuff + Pytest + Docker + GHCR"] -.->|"Valida y publica"| FAPI
+    GH["GitHub Actions (CI/CD) Ruff + Pytest + Docker + GHCR"] -.->|"Valida y publica"| FAPI
 ```
 
 ### Stack Tecnológico
 
 | Capa | Tecnología | Puerto | Rol en la plataforma |
 | :--- | :--- | :---: | :--- |
-| **Orquestación** | Apache Airflow 2.10 (`LocalExecutor`) | `8080` | 3 DAGs: ingesta diaria + clima Open-Meteo (`@daily`), entrenamiento + *Quality Gate* (`@weekly`) y drift con Evidently (`@daily`) |
-| **Infraestructura** | Docker Compose / Docker Desktop | — | Despliegue reproducible multi-servicio con healthchecks y volúmenes persistentes |
+| **Orquestación** | Apache Airflow 2.10 (`LocalExecutor`) | `8080` | 3 DAGs escalonados UTC: ingesta (`01:00`), *drift* (`02:00`) y entrenamiento (`03:00` dom.) |
+| **Infraestructura** | Docker Compose | — | 9 contenedores con *healthchecks* dedicados y volúmenes persistentes |
 | **Data Lake** | MinIO (S3) | `9000` / `9001` | Buckets `raw-traffic`, `mlflow-artifacts` y `evidently-reports` |
-| **Data Warehouse** | PostgreSQL 16 (Multi-DB) | `5432` | Bases `traffic_dw` (`dw.traffic_incidences`, `dw.weather_observations`, `monitoring.*`), `mlflow` y `airflow` |
-| **Entrenamiento** | `scikit-learn` | — | Clasificador de severidad (`euskadi-traffic-severity`) con Walk-Forward CV y benchmark multi-año (`45d` vs `1y` vs `3y`) |
-| **Model Tracking** | MLflow Tracking & Model Registry | `5000` | Comparativa de experimentos, versionado en MinIO y promoción automática de `@champion` |
-| **Serving** | FastAPI + Uvicorn | `8000` | 5 endpoints limpios (`/health`, `/model-info`, `/reload-model`, `/predict`, `/predict/batch`) con enriquecimiento climático online |
-| **Visión bajo demanda** | Microservicio FastAPI + YOLOv8n (`vision-api`) | `8001` | API desacoplada con ~248 cámaras verificadas en Araba, Bizkaia y Gipuzkoa y detección ROI en dos pasadas |
-| **Frontend** | Streamlit + Plotly (menú lateral, 4 vistas) | `8501` | `Inicio`, `Mapa en vivo` (filtro `Alcance` por defecto en imprevistos reales + cámaras + foto original/YOLO en paralelo), `Simulador` y `Monitorizacion MLOps` |
-| **Monitorización** | Evidently + Grafana | `3000` | Detección estadística de *Data Drift* (Wasserstein, Jensen-Shannon), dashboard aprovisionado y embebido en Streamlit |
-| **CI/CD** | GitHub Actions | — | `ci.yml` (`ruff`, `pytest`, `docker compose config`, build) y `cd.yml` (publicación en GHCR + smoke test) |
+| **Data Warehouse** | PostgreSQL 16 (Multi-DB) | `5432` | Bases `traffic_dw` (`dw.*`, `monitoring.*`), `mlflow` y `airflow` |
+| **Entrenamiento** | `scikit-learn` + MLflow | `5000` | Validación temporal *Walk-Forward*, registro de artefactos y alias `@champion` |
+| **Serving Core** | FastAPI + Uvicorn | `8000` | Inferencia thread-safe con clima online, XAI contrafactual y recarga protegida por token |
+| **Visión CCTV** | Microservicio `services/vision_api` | `8001` | API independiente con YOLOv8n ONNX (doble pasada con ROI) sobre 248 cámaras activas |
+| **Frontend** | Streamlit + Plotly + Grafana iframe | `8501` | UI editorial en 4 vistas: `Inicio`, `Mapa en vivo`, `Simulador` y `Monitorización MLOps` |
+| **Monitorización** | Evidently + Grafana | `3000` | *Data drift* (Wasserstein/JSD por fecha real) + *prediction drift* JSD + HTML en MinIO |
+| **CI/CD** | GitHub Actions | — | `ci.yml` (`ruff`, `pytest`, build incl. `vision-api`) y `cd.yml` (GHCR + smoke test) |
+
+---
+
+## Decisiones de Arquitectura (ADRs) y Hallazgos Empíricos
+
+1. **Política de promoción anti-fuga de 3 reglas (`@champion` v14)**:
+   - *Regla 1 (Suelo de calidad)*: rechaza candidatos con `f1_macro < 0.45` o `balanced_accuracy < 0.45`.
+   - *Regla 2 (Holdout futuro estricto)*: si existen `>= 30` incidencias posteriores a `champion.train_end_date`, enfrenta al campeón y al candidato exactamente sobre esas mismas filas futuras.
+   - *Regla 3 (Desempate Walk-Forward)*: sin nuevos días futuros disponibles, compara `cv_f1_macro_mean` (`TimeSeriesSplit` de 4 cortes).
+   - *Estado observado en producción (`@champion` v14)*: `cv_f1_macro_mean = 0.583`, `f1_macro = 0.602`, `balanced_accuracy = 0.580`, `roc_auc_ovr = 0.709`, `weather_coverage_pct = 100.0%`.
+
+2. **Benchmark multi-año (`45 días` vs `1 año` vs `3 años`) sobre imprevistos reales**:
+   Al ingestar 3 años (`2023-12-11` -> `2026-12-10`) y evaluar todos los modelos sobre exactamente el mismo holdout futuro de **1.303 incidencias imprevistas** ([benchmark_multiyear_unplanned.json](docs/benchmark_multiyear_unplanned.json)):
+
+   | Configuración (`euskadi-traffic-unplanned-multiyear`) | Filas train | `ROC-AUC` | `Balanced Acc` | `F1 Macro` | Recall `ALTA` (`n=29`) |
+   | :--- | :---: | :---: | :---: | :---: | :---: |
+   | `45d` · `RandomForest` | `1.313` | `0.586` | `0.355` | **`0.351`** | `0.0 %` |
+   | `45d` · `HistGradientBoosting` | `1.313` | `0.526` | `0.335` | `0.328` | `0.0 %` |
+   | `1 año` · `HistGradientBoosting` | `10.106` | `0.629` | **`0.510`** | `0.316` | **`75.9 %`** |
+   | `3 años` · `HistGradientBoosting` + decay `365d` | `22.801` | **`0.637`** | `0.496` | `0.296` | **`75.9 %`** |
+   | `3 años` · `RandomForest` + decay `365d` | `22.801` | `0.619` | `0.440` | `0.337` | `44.8 %` |
+
+   *Conclusión*: la ventana deslizante de `45d` captura mejor la taxonomía reciente de etiquetas, mientras que ampliar a `1–3 años` dispara la sensibilidad en episodios graves `ALTA` del `0 %` al `75.9 %`, justificando combinar ambos criterios y exponer la comparativa en la pestaña de monitorización.
+
+3. **Desacoplamiento del microservicio de visión (`services/vision_api`)**:
+   Mantener `onnxruntime`, `pyproj` y `Pillow` aislados en el puerto `8001` evita sobrecargar las imágenes de Airflow y FastAPI Core (`:8000`), y permite resolver dinámicamente las URLs vigentes de cámaras en Bizkaia, Araba y Gipuzkoa sin bloquear la inferencia tabular (`< 10 ms` de latencia media en PostgreSQL).
+
+4. **Ventanas temporales reales y *Prediction Drift* en Evidently**:
+   El pipeline de monitorización (`src/traffic_mlops/monitoring/drift.py`) separa la referencia histórica frente a la ventana reciente estrictamente por `raw_date` (evitando particiones posicionales artificiales) y calcula `prediction_drift` como la distancia de Jensen-Shannon entre la distribución de severidad de entrenamiento y `monitoring.prediction_logs`.
 
 ---
 
 ## Recorrido Visual de la Plataforma
 
-### 1. Inicio: Visión General, Contadores del Almacén y Criterios (Streamlit)
-Resume el propósito de la plataforma, contadores reales en PostgreSQL (`131.097` incidencias históricas, `79.056` observaciones meteorológicas, `6.144` predicciones servidas), el flujo MLOps en 4 etapas y la explicación clara de la escala de severidad y el significado de la confianza.
+### 1. Inicio: Hero, KPIs en Tiempo Real y Guía Operativa
+Presenta el estado consolidado del almacén PostgreSQL (`131.697` incidencias históricas, `79.200` observaciones meteorológicas, `7.189` predicciones servidas), el `@champion` activo (`v14`), los cuatro pasos de ingeniería y la referencia oficial Trafikoa / XAI.
 
 ![Streamlit Inicio](docs/screenshots/01_streamlit_inicio.png)
 
-### 2. Mapa en Vivo: Imprevistos Reales, 248 Cámaras y Detección YOLOv8n en Paralelo
-Por defecto filtra el ruido de obras planificadas y puertos (`Alcance = Imprevistos reales`) y puntúa al instante las incidencias en vivo. Al clicar cualquier incidencia o icono de cámara, muestra el desglose de probabilidades junto con la imagen original y la detección **YOLOv8n asistida por ROI** lado a lado.
+### 2. Mapa en Vivo: Cámaras en Capa Base, Halos de Severidad y Factores XAI
+Filtra por defecto el ruido de obras recurrentes o puertos, superpone incidencias con halo blanco sobre 248 cámaras CCTV en azul translúcido y muestra el desglose de probabilidades, factores clave XAI (`pp`) y fotogramas original/YOLOv8n lado a lado.
 
 ![Streamlit Mapa en Vivo y YOLO](docs/screenshots/02_streamlit_mapa_yolo.png)
 
-### 3. Simulador «Qué Pasaría Si...» (Streamlit → FastAPI)
-Permite variar carretera, causa, hora, coordenadas y clima opcional, devolviendo al momento la predicción del `@champion`, latencia y distribución de probabilidad por clase.
+### 3. Simulador Contrafactual *What-If* con Escenarios Rápidos
+Incluye tres escenarios de ejemplo en un clic, control manual o enriquecimiento automático desde PostgreSQL, barras de probabilidad y explicación XAI instantánea.
 
 ![Streamlit Simulador](docs/screenshots/03_streamlit_simulador.png)
 
-### 4. Monitorización MLOps y Grafana Embebido (Evidently + Grafana)
-Muestra las métricas activas del modelo en producción (`v13`, `CV F1 0.584`, `ROC-AUC 0.701`), latencia de FastAPI (`10,2 ms`), estado de *Data Drift* (`53,3 %` de columnas con drift) directamente embebido desde Grafana y reportes HTML de Evidently en MinIO.
+### 4. Monitorización MLOps, Grafana Embebido e Insights del Modelo
+Reúne las métricas del `@champion`, recarga en caliente protegida por token (`X-Reload-Token`), panel embebido de Grafana (`latencia 9.63 ms`, `53.3%` *drift share*), importancia global de variables, gráfica del benchmark multi-año y reportes HTML de Evidently.
 
-![Monitorizacion MLOps con Grafana Embebido](docs/screenshots/04_streamlit_monitoring_grafana.png)
+![Monitorización MLOps con Grafana Embebido](docs/screenshots/04_streamlit_monitoring_grafana.png)
 
-### 5. Orquestación Automatizada de Pipelines (Apache Airflow)
-Tres DAGs desacoplados e idempotentes: `01_ingest_traffic_euskadi` (`@daily`), `02_train_and_register_model` (`@weekly`) y `03_monitor_data_drift` (`@daily`).
+### 5–8. Servicios de Orquestación, Experimentación y APIs REST
 
-![Apache Airflow DAGs](docs/screenshots/05_airflow_dags.png)
+| Apache Airflow (`01`, `02`, `03`) | MLflow Experiments y `@champion` |
+| :---: | :---: |
+| ![Apache Airflow DAGs](docs/screenshots/05_airflow_dags.png) | ![MLflow Experiments](docs/screenshots/06_mlflow_experiments.png) |
 
-### 6. Tracking de Experimentos y Model Registry (MLflow + MinIO)
-Registro comparativo de ejecuciones (`logistic_regression`, `random_forest`, `hist_gradient_boosting`), métrica cruzada `cv_f1_macro_mean`, `roc_auc_ovr` y versionado del `@champion`.
-
-![MLflow Experiments](docs/screenshots/06_mlflow_experiments.png)
-
-### 7. Serving REST Principal (FastAPI Core Swagger `:8000`)
-API de inferencia sobre severidad vial (`/health`, `/model-info`, `/reload-model`, `/predict`, `/predict/batch`) con recarga en caliente y registro automático en PostgreSQL.
-
-![FastAPI Core Swagger](docs/screenshots/07_fastapi_swagger.png)
-
-### 8. Microservicio Desacoplado de Visión (Vision API YOLO Swagger `:8001`)
-API independiente para catálogo verificado de cámaras en las tres provincias (`/cameras/active`), análisis puntual (`/cameras/{camera_id}/analyze`) y búsqueda espacial (`/nearest-analyze`).
-
-![Vision API Swagger](docs/screenshots/08_vision_api_swagger.png)
+| FastAPI Core Swagger (`:8000`) | Vision API YOLO Swagger (`:8001`) |
+| :---: | :---: |
+| ![FastAPI Core Swagger](docs/screenshots/07_fastapi_swagger.png) | ![Vision API Swagger](docs/screenshots/08_vision_api_swagger.png) |
 
 ---
 
-## Hallazgos Empíricos: Política Anti-Fuga y Benchmark Multi-Año (45 días vs 1 año vs 3 años)
+## Puesta en Marcha Rápida (Docker Compose)
 
-El pipeline de entrenamiento ([train.py](src/traffic_mlops/training/train.py) y [evaluate.py](src/traffic_mlops/training/evaluate.py)) aplica una **política automatizada de 3 reglas** para evitar *data leakage* temporal:
-
-1. **Suelo mínimo de calidad (*Quality Floor*):** rechaza cualquier candidato con `f1_macro < 0.45` o `balanced_accuracy < 0.45`.
-2. **Duelo limpio en datos estrictamente futuros (`zero_leakage_future_holdout`):** si existen `>= 30` incidencias con fecha posterior a `champion.train_end_date`, evalúa al `@champion` y al candidato sobre exactamente esas mismas filas.
-3. **Comparación por Walk-Forward CV (`TimeSeriesSplit` de 4 cortes):** cuando no hay suficientes días futuros aún, compara `cv_f1_macro_mean`.
-
-### ¿Qué pasa al quitar obras repetidas y evaluar 3 años completos sobre imprevistos reales?
-Al ingestar **3 años históricos** (`2023-12-11` → `2026-12-10`, **24.104 incidencias imprevistas etiquetadas**) y evaluar exactamente sobre las **1.303 incidencias imprevistas futuras nunca vistas** (`>= 2026-10-27`, resultados completos en [docs/benchmark_multiyear_unplanned.json](docs/benchmark_multiyear_unplanned.json)):
-
-| Experimento (`euskadi-traffic-unplanned-multiyear`) | Ventana / Filas | `ROC-AUC` | `F1 Macro` | Recall `ALTA` (29 casos) | `Log-loss` | Acierto en vías raras/nuevas |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| 3 clases — `45d` HGB | `1.313` | `0,526` | `0,328` | `0,0 %` | `1,273` | `43,4 %` (`n=228`) |
-| 3 clases — `1 año` HGB | `10.106` | `0,629` | `0,316` | **`75,9 %`** | `1,019` | `23,6 %` (`n=72`) |
-| 3 clases — `3 años` HGB + decay `365d` | `22.801` | **`0,637`** | `0,296` | **`75,9 %`** | `0,997` | `20,0 %` (`n=40`) |
-| 3 clases — `3 años` HGB + decay + calibrado | `22.801` | `0,633` | `0,273` | `0,0 %` | **`0,773`** | `52,5 %` (`n=40`) |
-| Riesgo binario (`BAJA` vs `COMPLICADA`) — `3 años` RF + decay + calibrado | `22.801` | `0,580` | **`0,541`** | — | **`0,690`** | **`67,5 %`** (`n=40`) |
-
-**Conclusión práctica:** Con 45 días el modelo casi nunca detecta casos graves `ALTA` (`0,0 %` recall); con 1–3 años y decaimiento temporal detecta hasta el `75,9 %` de los `ALTA`, pero el techo de la ficha JSON inicial (`ROC-AUC ~0,58–0,64`) confirma que **ningún modelo tabular puede adivinar cuántos carriles quedaron cortados sin información visual**. Por eso el sistema combina predicción probabilística en `:8000` con inspección bajo demanda de cámaras reales mediante YOLOv8n en `:8001`.
-
----
-
-## Proyectos Experimentales Separados
-
-- [`future_projects/bizkaia-cctv-yolo/`](future_projects/bizkaia-cctv-yolo/README.md): microservicio `vision-api` (`:8001`) con `YOLOv8n` ONNX en dos pasadas sobre las 248 cámaras activas de Trafikoa (`apps.trafikoa.euskadi.eus`), Bizkaimove y Vitoria-Gasteiz.
-- [`future_projects/bilbao-urban-speed/`](future_projects/bilbao-urban-speed/README.md): modelo independiente de regresión de velocidad y congestión urbana sobre aforadores de Bilbao.
-- Rama Git histórica completa previa a la separación: `archive/experimental-vision-and-speed`.
-
----
-
-## Puesta en Marcha Rápida (Docker Desktop)
-
-1. **Crea `.env` a partir de la plantilla** (si aún no existe):
+1. **Crea `.env` a partir de la plantilla**:
    ```powershell
    Copy-Item .env.example .env
    ```
 
-2. **Construye y levanta todo el stack:**
+2. **Construye y levanta todo el stack**:
    ```powershell
    docker compose up -d --build
    ```
 
-3. **Comprueba que todos los servicios están sanos:**
+3. **Verifica el estado de los contenedores y healthchecks**:
    ```powershell
    docker compose ps
    ```
 
-### Accesos y Credenciales por Defecto
+### Accesos Locales
 
-| Servicio | URL | Usuario / Contraseña |
+| Servicio | URL | Credenciales por defecto |
 | :--- | :--- | :--- |
-| **Streamlit (Frontend)** | http://localhost:8501 | — |
+| **Streamlit (Interfaz principal)** | http://localhost:8501 | — |
 | **FastAPI Core (Swagger UI)** | http://localhost:8000/docs | — |
-| **Vision API (YOLOv8n Swagger)** | http://localhost:8001/docs | — |
+| **Vision API YOLOv8n (Swagger UI)** | http://localhost:8001/docs | — |
 | **MLflow UI** | http://localhost:5000 | — |
 | **Apache Airflow UI** | http://localhost:8080 | `admin` / `admin` |
-| **MinIO Console (Data Lake)** | http://localhost:9001 | `minioadmin` / `minioadmin` |
-| **Grafana (Dashboard Drift)** | http://localhost:3000/d/euskadi-traffic-mlops | Acceso anónimo habilitado (`admin` / `admin` para editar) |
+| **MinIO Console (S3)** | http://localhost:9001 | `minioadmin` / `minioadmin` |
+| **Grafana (Dashboard Drift)** | http://localhost:3000/d/euskadi-traffic-mlops | Viewer anónimo (`admin` / `admin` para editar) |
 
 ---
 
-## Desarrollo y Tests en Local
+## Ejemplo de Inferencia y Explicabilidad (`POST /predict`)
 
 ```powershell
-pip install -e ".[dev]"
-ruff check src tests airflow/dags future_projects/bizkaia-cctv-yolo
-pytest -v
+$body = @{
+  incidence_type = "Accidente"
+  cause = "Alcance"
+  province = "BIZKAIA"
+  road = "A-8"
+  direction = "Irun"
+  latitude = 43.263
+  longitude = -2.935
+  pk_start = 115.0
+  pk_end = 116.5
+  hour = 18
+  day_of_week = 4
+  month = 11
+  include_explanation = $true
+} | ConvertTo-Json
+
+Invoke-RestMethod -Method Post -Uri "http://localhost:8000/predict" `
+  -ContentType "application/json" -Body $body | ConvertTo-Json -Depth 4
+```
+
+La respuesta devuelve `predicted_severity`, `probabilities`, `confidence`, `latency_ms` y la lista `explanation` con los factores clave locales (`feature`, `value`, `impact`, `direction`). Si se define `RELOAD_API_TOKEN` en `.env`, `POST /reload-model` exige la cabecera `X-Reload-Token`.
+
+---
+
+## Calidad, Tests y Estructura del Repositorio
+
+```powershell
+# Lint y formato (42 archivos Python)
+.\.venv\Scripts\ruff.exe format --check src tests airflow/dags services/vision_api
+.\.venv\Scripts\ruff.exe check src tests airflow/dags services/vision_api
+
+# Batería unitaria y de integración (22 tests)
+.\.venv\Scripts\pytest.exe -v --cov=traffic_mlops --cov-report=term-missing
+```
+
+```text
+.
+├── .github/workflows/          # CI (ruff, pytest, compose, builds) y CD (GHCR + smoke test)
+├── .streamlit/                 # Tema editorial claro para Streamlit
+├── airflow/                    # Dockerfile y 3 DAGs escalonados (ingesta, entrenamiento, drift)
+├── docker/                     # Dockerfiles de api, frontend y mlflow
+├── docs/                       # Benchmark multi-año y capturas + demo_showcase.gif
+├── infra/                      # Init multi-DB PostgreSQL y provisioning de Grafana
+├── services/vision_api/        # Microservicio independiente FastAPI + YOLOv8n ONNX (puerto 8001)
+├── src/traffic_mlops/          # Núcleo: config, ingestion, features, training, serving, monitoring, frontend
+└── tests/                      # Suite pytest (preprocessing, training, API/XAI, DAGs, drift, clima)
 ```

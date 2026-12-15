@@ -42,9 +42,9 @@ CREATE TABLE IF NOT EXISTS dw.weather_observations (
 class TrafficDataLoader:
     """Coordinates raw archival in MinIO and cleaned upserts in PostgreSQL."""
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(self, settings: Settings | None = None, engine: Engine | None = None) -> None:
         self.settings = settings or get_settings()
-        self._engine: Engine | None = None
+        self._engine: Engine | None = engine
         self._s3_client: Any = None
 
     @property

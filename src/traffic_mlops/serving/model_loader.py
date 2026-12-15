@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from datetime import UTC, datetime
 from typing import Any
 
@@ -16,8 +17,222 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
 from traffic_mlops.config import Settings, get_settings
+from traffic_mlops.features.preprocessing import ALL_MODEL_FEATURES
 
 logger = logging.getLogger(__name__)
+
+SEMANTIC_FEATURE_GROUPS: list[tuple[str, list[str]]] = [
+    ("Tipo de incidencia", ["incidence_type"]),
+    ("Causa reportada", ["cause"]),
+    ("Carretera", ["road_clean"]),
+    ("Sentido", ["direction_clean"]),
+    ("Provincia", ["province"]),
+    ("Tramo / PK", ["pk_start", "pk_end", "segment_length_km"]),
+    ("Ubicación GPS", ["latitude", "longitude", "has_valid_coords"]),
+    ("Franja horaria", ["hour", "time_slot"]),
+    (
+        "Día / Estacionalidad",
+        ["day_of_week", "month", "day_of_year_sin", "day_of_year_cos", "is_weekend"],
+    ),
+    (
+        "Meteorología",
+        [
+            "temp_c",
+            "precip_mm",
+            "precip_3h_mm",
+            "wind_gust_kmh",
+            "is_freezing_risk",
+            "is_heavy_rain",
+        ],
+    ),
+]
+
+_CATEGORICAL_NEUTRAL_VALUES: dict[str, str] = {
+    "incidence_type": "DESCONOCIDO",
+    "cause": "Desconocida",
+    "province": "DESCONOCIDO",
+    "road_clean": "OTRA",
+    "direction_clean": "DESCONOCIDO",
+    "time_slot": "dia",
+}
+
+_DAY_NAMES_ES = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+
+
+def _resolve_base_feature(transformed_name: str) -> str | None:
+    clean = transformed_name
+    for prefix in ("cat__", "num__"):
+        if clean.startswith(prefix):
+            clean = clean[len(prefix) :]
+            break
+    # Match longest known model feature prefix (handles OHE suffixes like road_clean_A-8)
+    for feat in sorted(ALL_MODEL_FEATURES, key=len, reverse=True):
+        if clean == feat or clean.startswith(f"{feat}_"):
+            return feat
+    return None
+
+
+def _group_for_feature(feature_name: str) -> str:
+    for group_label, cols in SEMANTIC_FEATURE_GROUPS:
+        if feature_name in cols:
+            return group_label
+    return feature_name
+
+
+def extract_global_feature_importances(model: Any) -> dict[str, float]:
+    """Aggregate tree importances or linear weights into human-readable semantic groups."""
+    if model is None:
+        return {}
+
+    named_steps = getattr(model, "named_steps", None)
+    preprocessor = named_steps.get("preprocessor") if named_steps else None
+    classifier = named_steps.get("classifier", model) if named_steps else model
+
+    raw_weights: np.ndarray | None = None
+    if hasattr(classifier, "feature_importances_"):
+        raw_weights = np.asarray(classifier.feature_importances_, dtype=float)
+    elif hasattr(classifier, "coef_"):
+        coef = np.asarray(classifier.coef_, dtype=float)
+        raw_weights = np.mean(np.abs(coef), axis=0) if coef.ndim > 1 else np.abs(coef)
+
+    if raw_weights is None or raw_weights.size == 0:
+        return {}
+
+    feature_names: list[str] | None = None
+    if preprocessor is not None and hasattr(preprocessor, "get_feature_names_out"):
+        try:
+            feature_names = [str(n) for n in preprocessor.get_feature_names_out()]
+        except Exception:
+            feature_names = None
+
+    if feature_names is None or len(feature_names) != len(raw_weights):
+        return {}
+
+    grouped: dict[str, float] = {}
+    for fname, weight in zip(feature_names, raw_weights, strict=False):
+        base = _resolve_base_feature(fname)
+        if not base:
+            continue
+        label = _group_for_feature(base)
+        grouped[label] = grouped.get(label, 0.0) + float(max(weight, 0.0))
+
+    total = sum(grouped.values())
+    if total <= 0:
+        return {}
+
+    normalized = {k: round(v / total, 4) for k, v in grouped.items()}
+    return dict(sorted(normalized.items(), key=lambda kv: kv[1], reverse=True))
+
+
+def _format_group_value(group_label: str, feat_row: pd.Series) -> str:
+    if group_label == "Tipo de incidencia":
+        return str(feat_row.get("incidence_type", "-"))
+    if group_label == "Causa reportada":
+        return str(feat_row.get("cause", "-"))
+    if group_label == "Carretera":
+        return str(feat_row.get("road_clean", "-"))
+    if group_label == "Sentido":
+        return str(feat_row.get("direction_clean", "-"))
+    if group_label == "Provincia":
+        return str(feat_row.get("province", "-"))
+    if group_label == "Tramo / PK":
+        pk = feat_row.get("pk_start")
+        seg = feat_row.get("segment_length_km")
+        if pd.notna(pk):
+            seg_txt = f" ({float(seg):.1f} km)" if pd.notna(seg) and float(seg) > 0 else ""
+            return f"PK {float(pk):.1f}{seg_txt}"
+        return "Sin PK"
+    if group_label == "Ubicación GPS":
+        lat, lon = feat_row.get("latitude"), feat_row.get("longitude")
+        if pd.notna(lat) and pd.notna(lon):
+            return f"{float(lat):.3f}, {float(lon):.3f}"
+        return "Sin coordenadas"
+    if group_label == "Franja horaria":
+        hour = feat_row.get("hour")
+        slot = str(feat_row.get("time_slot", ""))
+        return f"{int(hour):02d}:00 ({slot})" if pd.notna(hour) else slot or "-"
+    if group_label == "Día / Estacionalidad":
+        dow = feat_row.get("day_of_week")
+        month = feat_row.get("month")
+        day_txt = _DAY_NAMES_ES[int(dow)] if pd.notna(dow) and 0 <= int(dow) < 7 else "-"
+        m_txt = f"mes {int(month)}" if pd.notna(month) else ""
+        return f"{day_txt}, {m_txt}".strip(", ")
+    if group_label == "Meteorología":
+        temp = feat_row.get("temp_c")
+        precip = feat_row.get("precip_mm")
+        wind = feat_row.get("wind_gust_kmh")
+        parts: list[str] = []
+        if pd.notna(temp):
+            parts.append(f"{float(temp):.1f} °C")
+        if pd.notna(precip) and float(precip) > 0:
+            parts.append(f"{float(precip):.1f} mm/h")
+        if pd.notna(wind) and float(wind) >= 40:
+            parts.append(f"racha {float(wind):.0f} km/h")
+        return " · ".join(parts) if parts else "Tiempo estable / N/D"
+    return "-"
+
+
+def explain_single_prediction(
+    model: Any,
+    features_row_df: pd.DataFrame,
+    predicted_class: str,
+    base_proba: float,
+    top_k: int = 4,
+) -> list[dict[str, Any]]:
+    """Compute local semantic-group contributions in one vectorized predict_proba call."""
+    if model is None or not hasattr(model, "predict_proba") or features_row_df.empty:
+        return []
+
+    aligned_base = align_features_for_model(model, features_row_df.iloc[[0]])
+    classes = [str(c) for c in getattr(model, "classes_", [])]
+    if predicted_class not in classes:
+        return []
+    class_idx = classes.index(predicted_class)
+
+    feat_row = features_row_df.iloc[0]
+    perturbed_rows: list[pd.Series] = []
+    group_meta: list[tuple[str, str]] = []
+
+    base_series = aligned_base.iloc[0]
+    for group_label, cols in SEMANTIC_FEATURE_GROUPS:
+        present_cols = [c for c in cols if c in aligned_base.columns]
+        if not present_cols:
+            continue
+        row_copy = base_series.copy()
+        for col in present_cols:
+            if col in _CATEGORICAL_NEUTRAL_VALUES:
+                row_copy[col] = _CATEGORICAL_NEUTRAL_VALUES[col]
+            else:
+                row_copy[col] = np.nan
+        perturbed_rows.append(row_copy)
+        group_meta.append((group_label, _format_group_value(group_label, feat_row)))
+
+    if not perturbed_rows:
+        return []
+
+    batch_df = pd.DataFrame(perturbed_rows, columns=aligned_base.columns)
+    try:
+        probs = model.predict_proba(batch_df)[:, class_idx]
+    except Exception as exc:
+        logger.debug("Local XAI occlusion failed: %s", exc)
+        return []
+
+    factors: list[dict[str, Any]] = []
+    for (group_label, display_val), p_occ in zip(group_meta, probs, strict=False):
+        impact = round(float(base_proba - float(p_occ)), 4)
+        if abs(impact) < 0.002:
+            continue
+        factors.append(
+            {
+                "feature": group_label,
+                "value": display_val,
+                "impact": impact,
+                "direction": "up" if impact >= 0 else "down",
+            }
+        )
+
+    factors.sort(key=lambda item: abs(item["impact"]), reverse=True)
+    return factors[:top_k]
 
 
 class ServingState:
@@ -25,10 +240,12 @@ class ServingState:
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
+        self.lock = threading.RLock()
         self.model: Any = None
         self.model_version: str | None = None
         self.run_id: str | None = None
         self.metrics: dict[str, float] = {}
+        self.feature_importances: dict[str, float] = {}
         self.loaded_at: str | None = None
         self._engine: Engine | None = None
 
@@ -60,12 +277,15 @@ class ServingState:
             mv = client.get_model_version_by_alias(model_name, alias)
             run = client.get_run(mv.run_id)
             loaded_model = mlflow.sklearn.load_model(model_uri)
+            importances = extract_global_feature_importances(loaded_model)
 
-            self.model = loaded_model
-            self.model_version = str(mv.version)
-            self.run_id = mv.run_id
-            self.metrics = {k: float(v) for k, v in run.data.metrics.items()}
-            self.loaded_at = datetime.now(UTC).isoformat()
+            with self.lock:
+                self.model = loaded_model
+                self.model_version = str(mv.version)
+                self.run_id = mv.run_id
+                self.metrics = {k: float(v) for k, v in run.data.metrics.items()}
+                self.feature_importances = importances
+                self.loaded_at = datetime.now(UTC).isoformat()
 
             logger.info(
                 "Loaded model %s@%s (v%s, run_id=%s)",

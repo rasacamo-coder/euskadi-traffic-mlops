@@ -54,11 +54,22 @@ class TrafficIncidenceInput(BaseModel):
         default=True,
         description="Si True, completa meteorología horaria desde PostgreSQL cuando no se envía.",
     )
+    include_explanation: bool = Field(
+        default=True,
+        description="Si True, calcula factores clave locales (XAI) mediante oclusión por grupos.",
+    )
     # Optional hourly weather features
     temp_c: float | None = Field(default=None, description="Temperatura (°C)")
     precip_mm: float | None = Field(default=None, description="Precipitación horaria (mm)")
     precip_3h_mm: float | None = Field(default=None, description="Precipitación acumulada 3h (mm)")
     wind_gust_kmh: float | None = Field(default=None, description="Rachas de viento (km/h)")
+
+
+class ExplanationFactor(BaseModel):
+    feature: str
+    value: str
+    impact: float
+    direction: str
 
 
 class PredictionResponse(BaseModel):
@@ -68,6 +79,7 @@ class PredictionResponse(BaseModel):
     model_name: str
     model_version: str
     latency_ms: float
+    explanation: list[ExplanationFactor] = Field(default_factory=list)
 
 
 class BatchPredictionRequest(BaseModel):
@@ -96,3 +108,4 @@ class ModelInfoResponse(BaseModel):
     run_id: str | None
     metrics: dict[str, float]
     loaded_at: str | None
+    feature_importances: dict[str, float] = Field(default_factory=dict)

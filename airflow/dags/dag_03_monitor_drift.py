@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 @dag(
     dag_id="03_monitor_data_drift",
     description="Compute Evidently data drift reports and persist metrics for Grafana dashboards.",
-    schedule="@daily",
+    schedule="0 2 * * *",
     start_date=datetime(2026, 1, 1),
     catchup=False,
     max_active_runs=1,
