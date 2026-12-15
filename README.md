@@ -79,10 +79,11 @@ flowchart LR
 | **Infraestructura** | Docker Compose | — | 9 contenedores con *healthchecks* dedicados y volúmenes persistentes |
 | **Data Lake** | MinIO (S3) | `9000` / `9001` | Buckets `raw-traffic`, `mlflow-artifacts`, `evidently-reports` y `cctv-snapshots` (lifecycle 30d) |
 | **Data Warehouse** | PostgreSQL 16 (Multi-DB) | `5432` | Bases `traffic_dw` (`dw.*`, `monitoring.*`), `mlflow` y `airflow` |
-| **Entrenamiento** | `scikit-learn` + MLflow | `5000` | Validación temporal *Walk-Forward*, registro de artefactos y alias `@champion` |
-| **Serving Core** | FastAPI + Uvicorn | `8000` | Inferencia thread-safe con clima online, XAI contrafactual y recarga protegida por token |
+| **Entrenamiento** | `scikit-learn` + MLflow | `5000` | Validación *Walk-Forward*, contexto geoespacial OSM (`414.918` tramos) y alias `@champion` |
+| **Serving Core** | FastAPI + Uvicorn | `8000` | Inferencia *thread-safe* con clima + OSM (`cKDTree`), XAI y recarga protegida por token |
 | **Visión CCTV** | Microservicio `services/vision_api` | `8001` | API independiente con YOLOv8n ONNX (doble pasada con ROI) sobre 248 cámaras activas |
-| **Frontend** | Streamlit + Plotly + Grafana iframe | `8501` | UI editorial en 4 vistas: `Inicio`, `Mapa en vivo`, `Simulador` y `Monitorización MLOps` |
+| **Alertas seguras** | `AlertNotifier` (opt-in en `.env`) | — | Push saliente unidireccional vía Telegram (`sendPhoto`) o webhooks Discord/Slack permitidos |
+| **Frontend** | Streamlit + Plotly + Grafana iframe | `8501` | UI editorial: `Inicio`, `Mapa en vivo` (DATEX II + OSM + `t0`), `Simulador` y `Monitorización` |
 | **Monitorización** | Evidently + Grafana | `3000` | *Data drift* (Wasserstein/JSD por fecha real) + *prediction drift* JSD + HTML en MinIO |
 | **CI/CD** | GitHub Actions | — | `ci.yml` (`ruff`, `pytest`, build incl. `vision-api`) y `cd.yml` (GHCR + smoke test) |
 
@@ -115,6 +116,13 @@ flowchart LR
 4. **Ventanas temporales reales y *Prediction Drift* en Evidently**:
    El pipeline de monitorización (`src/traffic_mlops/monitoring/drift.py`) separa la referencia histórica frente a la ventana reciente estrictamente por `raw_date` (evitando particiones posicionales artificiales) y calcula `prediction_drift` como la distancia de Jensen-Shannon entre la distribución de severidad de entrenamiento y `monitoring.prediction_logs`.
 
+5. **Enriquecimiento geoespacial OpenStreetMap offline (`414.918` tramos) y colector DT-GV DATEX II**:
+   - **OSM offline (`pais-vasco-latest.osm.pbf`, ODbL):** ingestado una sola vez en `dw.osm_road_segments` e indexado en memoria con `cKDTree` (`< 1 ms` por consulta). Sobre la ventana de 45 días (`2.583` filas), alcanza un **`98,1 %` de cobertura** (`70,2 %` con `lanes` informado) y en comparativa A/B controlada elevó el **Holdout F1 Macro de `RandomForest` de `0,5815` a `0,5905`** (`+0,009`) y el **ROC-AUC de `HistGradientBoosting` a `0,7101`** (manteniendo la puerta anti-fuga `@champion v14` activa mientras no supere en CV o holdout futuro estricto).
+   - **Colector DT-GV DATEX II (`nap.dgt.es/datex2/dt-gv/...`):** persiste `149` registros activos en `dw.datex2_situations` y enriquece `Mapa en vivo` con `accidentType`, `lengthAffected` y restricciones de carril. Las variables proxy de severidad (`impactOnTraffic`, `delaysType`) se excluyen estrictamente del entrenamiento (`test_osm_and_datex2.py`) para evitar *target leakage*.
+
+6. **Notificaciones salientes seguras por diseño (opt-in):**
+   El módulo `src/traffic_mlops/notifications/alerts.py` opera únicamente mediante peticiones HTTPS salientes sin abrir puertos entrantes ni almacenar tokens en el repositorio (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` y lista blanca estricta HTTPS de Discord/Slack en `.env`), redacta credenciales en logs ante errores de red y desduplica envíos mediante `notified_at`.
+
 ---
 
 ## Recorrido Visual de la Plataforma
@@ -124,8 +132,8 @@ Presenta el estado consolidado del almacén PostgreSQL (`131.697` incidencias hi
 
 ![Streamlit Inicio](docs/screenshots/01_streamlit_inicio.png)
 
-### 2. Mapa en Vivo: Cámaras en Capa Base, Halos de Severidad, XAI y Captura Inicial (`t0`)
-Filtra por defecto el ruido de obras recurrentes o puertos, superpone incidencias con halo blanco sobre 248 cámaras CCTV en azul translúcido y muestra el desglose de probabilidades, factores clave XAI (`pp`) y pestañas **«Captura inicial (t0)» vs «Cámara en directo»** con fotogramas original y YOLOv8n lado a lado.
+### 2. Mapa en Vivo: Cámaras, Halos, XAI, DT-GV + OSM y Captura Inicial (`t0`)
+Filtra por defecto el ruido de obras recurrentes o puertos, superpone incidencias con halo blanco sobre 248 cámaras CCTV en azul translúcido y muestra el desglose de probabilidades, el contexto físico en vivo (**Detalle oficial DT-GV DATEX II** + **Geometría vía OSM**), los factores clave XAI (`pp`) y las pestañas **«Captura inicial (t0)» vs «Cámara en directo»** con fotogramas original y YOLOv8n lado a lado.
 
 ![Streamlit Mapa en Vivo y YOLO](docs/screenshots/02_streamlit_mapa_yolo.png)
 
@@ -212,13 +220,15 @@ La respuesta devuelve `predicted_severity`, `probabilities`, `confidence`, `late
 ## Calidad, Tests y Estructura del Repositorio
 
 ```powershell
-# Lint y formato (42 archivos Python)
+# Lint y formato (51 archivos Python)
 .\.venv\Scripts\ruff.exe format --check src tests airflow/dags services/vision_api
 .\.venv\Scripts\ruff.exe check src tests airflow/dags services/vision_api
 
-# Batería unitaria y de integración (23 tests)
+# Batería unitaria y de integración (28 tests)
 .\.venv\Scripts\pytest.exe -v --cov=traffic_mlops --cov-report=term-missing
 ```
+
+*(Nota de atribución abierta: geometría vial de OpenStreetMap cargada mediante `python -m traffic_mlops.ingestion.osm_loader` © OpenStreetMap contributors bajo licencia ODbL).*
 
 ```text
 .

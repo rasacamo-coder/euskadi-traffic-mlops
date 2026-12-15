@@ -38,13 +38,13 @@ _UPSERT_SNAPSHOT_SQL = text(
         camera_id, camera_name, distance_km, status,
         vehicle_count, cars, heavy_vehicles,
         traffic_label, light_label, visibility_label,
-        original_s3_uri, annotated_s3_uri, reason
+        original_s3_uri, annotated_s3_uri, reason, notified_at
     ) VALUES (
         :incidence_id, :captured_at, :incidence_start, :incidence_type, :province, :road,
         :camera_id, :camera_name, :distance_km, :status,
         :vehicle_count, :cars, :heavy_vehicles,
         :traffic_label, :light_label, :visibility_label,
-        :original_s3_uri, :annotated_s3_uri, :reason
+        :original_s3_uri, :annotated_s3_uri, :reason, :notified_at
     )
     ON CONFLICT (incidence_id) DO UPDATE SET
         captured_at      = EXCLUDED.captured_at,
@@ -60,7 +60,8 @@ _UPSERT_SNAPSHOT_SQL = text(
         visibility_label = EXCLUDED.visibility_label,
         original_s3_uri  = EXCLUDED.original_s3_uri,
         annotated_s3_uri = EXCLUDED.annotated_s3_uri,
-        reason           = EXCLUDED.reason
+        reason           = EXCLUDED.reason,
+        notified_at      = COALESCE(EXCLUDED.notified_at, dw.incidence_snapshots.notified_at)
     """
 )
 
@@ -87,12 +88,14 @@ class SnapshotCaptureService:
         engine: Engine | None = None,
         s3_client: Any = None,
         traffic_client: EuskadiTrafficClient | None = None,
+        notifier: Any = None,
     ) -> None:
         self.settings = settings or get_settings()
         self._engine: Engine | None = engine
         self._owns_engine: bool = engine is None
         self._s3_client: Any = s3_client
         self._traffic_client: EuskadiTrafficClient | None = traffic_client
+        self._notifier: Any = notifier
 
     @property
     def engine(self) -> Engine:
@@ -123,6 +126,14 @@ class SnapshotCaptureService:
     def ensure_snapshots_table(self) -> None:
         """Create dw.incidence_snapshots idempotently if missing (concurrency-safe)."""
         if inspect(self.engine).has_table("incidence_snapshots", schema="dw"):
+            if self.engine.dialect.name == "postgresql":
+                with self.engine.begin() as conn:
+                    conn.execute(
+                        text(
+                            "ALTER TABLE dw.incidence_snapshots "
+                            "ADD COLUMN IF NOT EXISTS notified_at TIMESTAMP WITH TIME ZONE"
+                        )
+                    )
             return
 
         ddl_table = """
@@ -145,7 +156,8 @@ class SnapshotCaptureService:
             visibility_label  TEXT,
             original_s3_uri   TEXT,
             annotated_s3_uri  TEXT,
-            reason            TEXT
+            reason            TEXT,
+            notified_at       TIMESTAMP
         )
         """
         if self.engine.dialect.name == "sqlite":
@@ -275,6 +287,8 @@ class SnapshotCaptureService:
                         "incidence_type": inc_type,
                         "province": normalize_province(item.get("province")),
                         "road": normalize_road(item.get("road")),
+                        "city_town": item.get("cityTown"),
+                        "cause": item.get("cause"),
                         "incidence_start": _parse_start_ts(item.get("startDate")),
                         "lat": float(lat),
                         "lon": float(lon),
@@ -285,10 +299,33 @@ class SnapshotCaptureService:
             pending = [c for c in eligible if c["incidence_id"] not in seen_ids]
             batch = pending[: max(0, int(max_captures_per_run))]
 
+            from traffic_mlops.notifications.alerts import AlertNotifier
+
+            notifier = self._notifier or AlertNotifier(self.settings)
+            alerts_enabled = notifier.has_telegram or notifier.has_webhook
+            datex2_records: list[dict[str, Any]] = []
+            osm_index: Any = None
+            if alerts_enabled and any(
+                c["incidence_type"] in self.settings.alert_incidence_type_set for c in batch
+            ):
+                try:
+                    from traffic_mlops.ingestion.datex2_client import fetch_live_datex2_situations
+
+                    datex2_records = fetch_live_datex2_situations(self.settings.datex2_dtgv_url)
+                except Exception as exc:
+                    logger.debug("Skipping DT-GV enrichment on alert: %s", exc)
+                try:
+                    from traffic_mlops.ingestion.osm_loader import OSMRoadIndex
+
+                    osm_index = OSMRoadIndex.from_engine(self.engine)
+                except Exception as exc:
+                    logger.debug("Skipping OSM enrichment on alert: %s", exc)
+
             vision_url = f"{self.settings.vision_api_url.rstrip('/')}/nearest-analyze"
             captured = 0
             no_camera = 0
             errors = 0
+            notified = 0
             rows_to_persist: list[dict[str, Any]] = []
 
             for item in batch:
@@ -315,67 +352,104 @@ class SnapshotCaptureService:
                     )
                     continue
 
+                yolo_bytes: bytes | None = None
                 if data.get("found"):
                     date_prefix = now_utc.strftime("snapshots/year=%Y/month=%m/day=%d")
                     safe = _safe_id(item["incidence_id"])
                     orig_uri = self._upload_b64_jpeg(
                         bucket, f"{date_prefix}/{safe}_orig.jpg", data.get("original_image_b64")
                     )
+                    ann_b64 = data.get("annotated_image_b64")
                     yolo_uri = self._upload_b64_jpeg(
-                        bucket, f"{date_prefix}/{safe}_yolo.jpg", data.get("annotated_image_b64")
+                        bucket, f"{date_prefix}/{safe}_yolo.jpg", ann_b64
                     )
+                    if ann_b64:
+                        yolo_bytes = base64.b64decode(ann_b64)
                     yolo = data.get("yolo") or {}
                     labels = data.get("labels") or {}
-                    rows_to_persist.append(
-                        {
-                            "incidence_id": item["incidence_id"],
-                            "captured_at": now_utc,
-                            "incidence_start": item["incidence_start"],
-                            "incidence_type": item["incidence_type"],
-                            "province": item["province"],
-                            "road": item["road"],
-                            "camera_id": data.get("camera_id"),
-                            "camera_name": data.get("camera_name"),
-                            "distance_km": data.get("distance_km"),
-                            "status": "captured",
-                            "vehicle_count": int(yolo.get("vehicle_count") or 0),
-                            "cars": int(yolo.get("cars") or 0),
-                            "heavy_vehicles": int(yolo.get("heavy_vehicles") or 0),
-                            "traffic_label": labels.get("trafico"),
-                            "light_label": labels.get("luz"),
-                            "visibility_label": labels.get("visibilidad"),
-                            "original_s3_uri": orig_uri,
-                            "annotated_s3_uri": yolo_uri,
-                            "reason": None,
-                        }
-                    )
+                    row_entry: dict[str, Any] = {
+                        "incidence_id": item["incidence_id"],
+                        "captured_at": now_utc,
+                        "incidence_start": item["incidence_start"],
+                        "incidence_type": item["incidence_type"],
+                        "province": item["province"],
+                        "road": item["road"],
+                        "camera_id": data.get("camera_id"),
+                        "camera_name": data.get("camera_name"),
+                        "distance_km": data.get("distance_km"),
+                        "status": "captured",
+                        "vehicle_count": int(yolo.get("vehicle_count") or 0),
+                        "cars": int(yolo.get("cars") or 0),
+                        "heavy_vehicles": int(yolo.get("heavy_vehicles") or 0),
+                        "traffic_label": labels.get("trafico"),
+                        "light_label": labels.get("luz"),
+                        "visibility_label": labels.get("visibilidad"),
+                        "original_s3_uri": orig_uri,
+                        "annotated_s3_uri": yolo_uri,
+                        "reason": None,
+                        "notified_at": None,
+                    }
                     captured += 1
                 else:
-                    rows_to_persist.append(
-                        {
-                            "incidence_id": item["incidence_id"],
-                            "captured_at": now_utc,
-                            "incidence_start": item["incidence_start"],
-                            "incidence_type": item["incidence_type"],
-                            "province": item["province"],
-                            "road": item["road"],
-                            "camera_id": None,
-                            "camera_name": None,
-                            "distance_km": None,
-                            "status": "no_camera",
-                            "vehicle_count": None,
-                            "cars": None,
-                            "heavy_vehicles": None,
-                            "traffic_label": None,
-                            "light_label": None,
-                            "visibility_label": None,
-                            "original_s3_uri": None,
-                            "annotated_s3_uri": None,
-                            "reason": data.get("reason")
-                            or f"No active camera within {max_km:.1f} km",
-                        }
-                    )
+                    row_entry = {
+                        "incidence_id": item["incidence_id"],
+                        "captured_at": now_utc,
+                        "incidence_start": item["incidence_start"],
+                        "incidence_type": item["incidence_type"],
+                        "province": item["province"],
+                        "road": item["road"],
+                        "camera_id": None,
+                        "camera_name": None,
+                        "distance_km": None,
+                        "status": "no_camera",
+                        "vehicle_count": None,
+                        "cars": None,
+                        "heavy_vehicles": None,
+                        "traffic_label": None,
+                        "light_label": None,
+                        "visibility_label": None,
+                        "original_s3_uri": None,
+                        "annotated_s3_uri": None,
+                        "reason": data.get("reason") or f"No active camera within {max_km:.1f} km",
+                        "notified_at": None,
+                    }
                     no_camera += 1
+
+                if (
+                    alerts_enabled
+                    and item["incidence_type"] in self.settings.alert_incidence_type_set
+                ):
+                    alert_ctx = {
+                        **row_entry,
+                        "city_town": item.get("city_town"),
+                        "cause": item.get("cause"),
+                    }
+                    if datex2_records:
+                        from traffic_mlops.ingestion.datex2_client import (
+                            format_datex2_summary_es,
+                            match_datex2_to_incidence,
+                        )
+
+                        dx_match = match_datex2_to_incidence(
+                            item["road"],
+                            item["lat"],
+                            item["lon"],
+                            item["province"],
+                            datex2_records,
+                        )
+                        alert_ctx["datex2_summary"] = format_datex2_summary_es(dx_match)
+                    if osm_index is not None:
+                        from traffic_mlops.ingestion.osm_loader import format_osm_summary_es
+
+                        osm_match = osm_index.lookup(item["lat"], item["lon"], item["road"])
+                        alert_ctx["osm_summary"] = format_osm_summary_es(osm_match)
+
+                    alert_res = notifier.notify_new_incidence(alert_ctx, yolo_jpeg_bytes=yolo_bytes)
+                    if alert_res.get("sent"):
+                        row_entry["notified_at"] = datetime.now(UTC)
+                        notified += 1
+
+                rows_to_persist.append(row_entry)
 
             if rows_to_persist:
                 with self.engine.begin() as conn:
@@ -388,6 +462,7 @@ class SnapshotCaptureService:
                 "attempted": len(batch),
                 "captured": captured,
                 "no_camera": no_camera,
+                "notified": notified,
                 "errors": errors,
             }
             logger.info("Snapshot capture summary: %s", summary)

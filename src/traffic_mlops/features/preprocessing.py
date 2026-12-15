@@ -18,6 +18,8 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 EUSKADI_LAT_MIN, EUSKADI_LAT_MAX = 42.3, 43.6
 EUSKADI_LON_MIN, EUSKADI_LON_MAX = -3.6, -1.6
 
+OSM_CATEGORICAL_FEATURES = ["osm_highway"]
+
 CATEGORICAL_FEATURES = [
     "incidence_type",
     "cause",
@@ -25,6 +27,7 @@ CATEGORICAL_FEATURES = [
     "road_clean",
     "direction_clean",
     "time_slot",
+    *OSM_CATEGORICAL_FEATURES,
 ]
 
 WEATHER_FEATURES = [
@@ -34,6 +37,14 @@ WEATHER_FEATURES = [
     "wind_gust_kmh",
     "is_freezing_risk",
     "is_heavy_rain",
+]
+
+OSM_NUMERIC_FEATURES = [
+    "osm_lanes",
+    "osm_maxspeed",
+    "osm_is_tunnel",
+    "osm_is_bridge",
+    "osm_is_link",
 ]
 
 UNPLANNED_INCIDENCE_TYPES = {
@@ -57,6 +68,7 @@ NUMERIC_FEATURES = [
     "is_weekend",
     "has_valid_coords",
     *WEATHER_FEATURES,
+    *OSM_NUMERIC_FEATURES,
 ]
 
 ALL_MODEL_FEATURES = CATEGORICAL_FEATURES + NUMERIC_FEATURES
@@ -268,9 +280,21 @@ def extract_features(df: pd.DataFrame) -> pd.DataFrame:
         doy_fallback = pd.Series(month.astype(float) * 30.4, index=df.index)
         day_of_year = ts.dt.dayofyear.astype(float).fillna(doy_fallback)
     else:
-        hour = pd.to_numeric(df.get("hour", 12), errors="coerce").fillna(12).astype(int)
-        dow = pd.to_numeric(df.get("day_of_week", 2), errors="coerce").fillna(2).astype(int)
-        month = pd.to_numeric(df.get("month", 6), errors="coerce").fillna(6).astype(int)
+        hour = (
+            pd.to_numeric(df.get("hour", pd.Series(12, index=df.index)), errors="coerce")
+            .fillna(12)
+            .astype(int)
+        )
+        dow = (
+            pd.to_numeric(df.get("day_of_week", pd.Series(2, index=df.index)), errors="coerce")
+            .fillna(2)
+            .astype(int)
+        )
+        month = (
+            pd.to_numeric(df.get("month", pd.Series(6, index=df.index)), errors="coerce")
+            .fillna(6)
+            .astype(int)
+        )
         day_of_year = pd.Series(month.astype(float) * 30.4, index=df.index)
 
     out["hour"] = hour.clip(0, 23)
@@ -296,6 +320,20 @@ def extract_features(df: pd.DataFrame) -> pd.DataFrame:
     out["is_heavy_rain"] = np.where(
         out["precip_mm"].notna(), (out["precip_mm"] >= 4.0).astype(float), np.nan
     )
+
+    # Optional offline OpenStreetMap structural road attributes
+    if "osm_highway" in df.columns:
+        out["osm_highway"] = df["osm_highway"].map(
+            lambda v: normalize_text(v, default="DESCONOCIDO")
+        )
+    else:
+        out["osm_highway"] = "DESCONOCIDO"
+
+    for col in OSM_NUMERIC_FEATURES:
+        if col in df.columns:
+            out[col] = df[col].map(safe_float)
+        else:
+            out[col] = np.nan
 
     return out[ALL_MODEL_FEATURES]
 

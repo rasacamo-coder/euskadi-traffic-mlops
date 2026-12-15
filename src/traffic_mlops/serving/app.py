@@ -69,28 +69,59 @@ def _clean_nan(value: Any) -> Any:
 
 def _enrich_weather_rows(items: list[TrafficIncidenceInput]) -> list[dict[str, Any]]:
     rows = [item.model_dump() for item in items]
-    needs_lookup = any(
+    needs_weather = any(
         r.get("enrich_from_feature_store", True) and r.get("temp_c") is None for r in rows
     )
-    if not needs_lookup:
-        return rows
+    needs_osm = any(
+        r.get("enrich_from_feature_store", True) and r.get("osm_highway") is None for r in rows
+    )
 
-    try:
-        loader = TrafficDataLoader(serving_state.settings, engine=serving_state.engine)
-        cache: dict[tuple[str, int], dict[str, float]] = {}
-        for row in rows:
-            if not row.get("enrich_from_feature_store", True) or row.get("temp_c") is not None:
-                continue
-            prov = str(row.get("province") or "BIZKAIA")
-            hour = int(row.get("hour") if row.get("hour") is not None else 12)
-            key = (prov, hour)
-            if key not in cache:
-                cache[key] = loader.lookup_online_weather(prov, hour)
-            for k, v in cache[key].items():
-                if row.get(k) is None:
-                    row[k] = v
-    except Exception as exc:
-        logger.debug("Online weather lookup skipped: %s", exc)
+    if needs_weather:
+        try:
+            loader = TrafficDataLoader(serving_state.settings, engine=serving_state.engine)
+            cache: dict[tuple[str, int], dict[str, float]] = {}
+            for row in rows:
+                if not row.get("enrich_from_feature_store", True) or row.get("temp_c") is not None:
+                    continue
+                prov = str(row.get("province") or "BIZKAIA")
+                hour = int(row.get("hour") if row.get("hour") is not None else 12)
+                key = (prov, hour)
+                if key not in cache:
+                    cache[key] = loader.lookup_online_weather(prov, hour)
+                for k, v in cache[key].items():
+                    if row.get(k) is None:
+                        row[k] = v
+        except Exception as exc:
+            logger.debug("Online weather lookup skipped: %s", exc)
+
+    if needs_osm:
+        try:
+            osm_index = serving_state.get_osm_index()
+            if osm_index is not None:
+                for row in rows:
+                    if (
+                        not row.get("enrich_from_feature_store", True)
+                        or row.get("osm_highway") is not None
+                    ):
+                        continue
+                    match = osm_index.lookup(
+                        row.get("latitude"),
+                        row.get("longitude"),
+                        road_clean=row.get("road"),
+                    )
+                    for k in (
+                        "osm_highway",
+                        "osm_lanes",
+                        "osm_maxspeed",
+                        "osm_is_tunnel",
+                        "osm_is_bridge",
+                        "osm_is_link",
+                    ):
+                        val = match.get(k)
+                        if val is not None and not (isinstance(val, float) and np.isnan(val)):
+                            row[k] = val
+        except Exception as exc:
+            logger.debug("Online OSM lookup skipped: %s", exc)
 
     return rows
 

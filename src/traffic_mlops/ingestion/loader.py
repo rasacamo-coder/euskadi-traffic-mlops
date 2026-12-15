@@ -339,30 +339,34 @@ class TrafficDataLoader:
             )
             w_rows = res.mappings().all()
 
-        if not w_rows:
-            return inc_df
-
-        weather_df = pd.DataFrame([dict(r) for r in w_rows])
-        weather_df["province"] = weather_df["province"].map(normalize_province)
-        weather_df["obs_date"] = pd.to_datetime(weather_df["obs_date"]).dt.date
-        weather_df["hour"] = weather_df["hour"].astype(int)
-
         out = inc_df.copy()
-        out["province"] = out["province"].map(normalize_province)
-        out["_obs_date"] = pd.to_datetime(out["raw_date"], errors="coerce").dt.date
-        if "start_date" in out.columns and out["start_date"].notna().any():
-            ts = pd.to_datetime(out["start_date"], errors="coerce", utc=True)
-            out["_hour"] = ts.dt.hour.fillna(12).astype(int)
-        else:
-            out["_hour"] = 12
+        if w_rows:
+            weather_df = pd.DataFrame([dict(r) for r in w_rows])
+            weather_df["province"] = weather_df["province"].map(normalize_province)
+            weather_df["obs_date"] = pd.to_datetime(weather_df["obs_date"]).dt.date
+            weather_df["hour"] = weather_df["hour"].astype(int)
 
-        out = out.merge(
-            weather_df,
-            how="left",
-            left_on=["province", "_obs_date", "_hour"],
-            right_on=["province", "obs_date", "hour"],
-        )
-        return out.drop(columns=["_obs_date", "_hour", "obs_date", "hour"], errors="ignore")
+            out["province"] = out["province"].map(normalize_province)
+            out["_obs_date"] = pd.to_datetime(out["raw_date"], errors="coerce").dt.date
+            if "start_date" in out.columns and out["start_date"].notna().any():
+                ts = pd.to_datetime(out["start_date"], errors="coerce", utc=True)
+                out["_hour"] = ts.dt.hour.fillna(12).astype(int)
+            else:
+                out["_hour"] = 12
+
+            out = out.merge(
+                weather_df,
+                how="left",
+                left_on=["province", "_obs_date", "_hour"],
+                right_on=["province", "obs_date", "hour"],
+            ).drop(columns=["_obs_date", "_hour", "obs_date", "hour"], errors="ignore")
+
+        from traffic_mlops.ingestion.osm_loader import OSMRoadIndex
+
+        osm_index = OSMRoadIndex.from_engine(self.engine)
+        if osm_index is not None:
+            out = osm_index.enrich_dataframe(out)
+        return out
 
     def lookup_online_weather(self, province: str, hour: int) -> dict[str, float]:
         """Fast (<5 ms) provincial hourly weather lookup for online FastAPI inference."""

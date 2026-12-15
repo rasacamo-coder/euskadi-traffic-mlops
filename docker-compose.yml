@@ -27,6 +27,13 @@ x-airflow-common: &airflow-common
     MINIO_BUCKET_SNAPSHOTS: ${MINIO_BUCKET_SNAPSHOTS:-cctv-snapshots}
     RELOAD_API_TOKEN: ${RELOAD_API_TOKEN:-}
     EUSKADI_TRAFFIC_API_URL: ${EUSKADI_TRAFFIC_API_URL:-https://api.euskadi.eus/traffic/v1.0}
+    OSM_PBF_URL: ${OSM_PBF_URL:-https://download.geofabrik.de/europe/spain/pais-vasco-latest.osm.pbf}
+    DATEX2_DTGV_URL: ${DATEX2_DTGV_URL:-https://nap.dgt.es/datex2/dt-gv/SituationPublication/all/content.xml}
+    TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+    TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+    ALERT_INCIDENCE_TYPES: ${ALERT_INCIDENCE_TYPES:-Accidente}
+    PUBLIC_FRONTEND_URL: ${PUBLIC_FRONTEND_URL:-http://localhost:8501}
     PYTHONPATH: /opt/airflow/project/src
   volumes:
     - ./airflow/dags:/opt/airflow/dags
@@ -293,6 +300,7 @@ services:
       MINIO_BUCKET_EVIDENTLY: ${MINIO_BUCKET_EVIDENTLY:-evidently-reports}
       MINIO_BUCKET_SNAPSHOTS: ${MINIO_BUCKET_SNAPSHOTS:-cctv-snapshots}
       EUSKADI_TRAFFIC_API_URL: ${EUSKADI_TRAFFIC_API_URL:-https://api.euskadi.eus/traffic/v1.0}
+      DATEX2_DTGV_URL: ${DATEX2_DTGV_URL:-https://nap.dgt.es/datex2/dt-gv/SituationPublication/all/content.xml}
       PUBLIC_MLFLOW_URL: ${PUBLIC_MLFLOW_URL:-http://localhost:5000}
       PUBLIC_AIRFLOW_URL: ${PUBLIC_AIRFLOW_URL:-http://localhost:8080}
       PUBLIC_MINIO_URL: ${PUBLIC_MINIO_URL:-http://localhost:9001}

@@ -45,14 +45,28 @@ class Settings(BaseSettings):
     euskadi_traffic_api_url: str = "https://api.euskadi.eus/traffic/v1.0"
     open_meteo_archive_url: str = "https://archive-api.open-meteo.com/v1/archive"
     open_meteo_forecast_url: str = "https://api.open-meteo.com/v1/forecast"
+    osm_pbf_url: str = "https://download.geofabrik.de/europe/spain/pais-vasco-latest.osm.pbf"
+    datex2_dtgv_url: str = "https://nap.dgt.es/datex2/dt-gv/SituationPublication/all/content.xml"
 
-    # Public browser URLs exposed in UI chips
+    # Security-first outbound-only accident notifications (strictly opt-in via .env)
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    alert_webhook_url: str = ""
+    alert_incidence_types: str = "Accidente"
+
+    # Public browser URLs exposed in UI chips & alert links
+    public_frontend_url: str = "http://localhost:8501"
     public_mlflow_url: str = "http://localhost:5000"
     public_airflow_url: str = "http://localhost:8080"
     public_minio_url: str = "http://localhost:9001"
     public_grafana_url: str = "http://localhost:3000"
     public_api_docs_url: str = "http://localhost:8000/docs"
     public_vision_docs_url: str = "http://localhost:8001/docs"
+
+    @property
+    def alert_incidence_type_set(self) -> set[str]:
+        items = {item.strip() for item in self.alert_incidence_types.split(",") if item.strip()}
+        return items or {"Accidente"}
 
     @property
     def cors_origin_list(self) -> list[str]:

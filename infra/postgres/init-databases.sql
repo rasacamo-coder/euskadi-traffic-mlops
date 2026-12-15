@@ -156,10 +156,69 @@ CREATE TABLE IF NOT EXISTS dw.incidence_snapshots (
     visibility_label  TEXT,
     original_s3_uri   TEXT,
     annotated_s3_uri  TEXT,
-    reason            TEXT
+    reason            TEXT,
+    notified_at       TIMESTAMP WITH TIME ZONE
 );
 
 CREATE INDEX IF NOT EXISTS idx_incidence_snapshots_captured_at
     ON dw.incidence_snapshots (captured_at DESC);
 CREATE INDEX IF NOT EXISTS idx_incidence_snapshots_status
     ON dw.incidence_snapshots (status);
+
+-- ============================================================================
+-- Offline OpenStreetMap Road Geometry Context (Geofabrik Basque Country PBF)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS dw.osm_road_segments (
+    segment_id      TEXT PRIMARY KEY,
+    way_id          BIGINT NOT NULL,
+    road_ref        TEXT,
+    road_name       TEXT,
+    highway_type    TEXT NOT NULL,
+    lanes           INTEGER,
+    maxspeed_kmh    INTEGER,
+    is_tunnel       BOOLEAN NOT NULL DEFAULT FALSE,
+    is_bridge       BOOLEAN NOT NULL DEFAULT FALSE,
+    is_oneway       BOOLEAN NOT NULL DEFAULT FALSE,
+    is_link         BOOLEAN NOT NULL DEFAULT FALSE,
+    lat             DOUBLE PRECISION NOT NULL,
+    lon             DOUBLE PRECISION NOT NULL,
+    updated_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_osm_road_segments_ref
+    ON dw.osm_road_segments (road_ref);
+CREATE INDEX IF NOT EXISTS idx_osm_road_segments_coords
+    ON dw.osm_road_segments (lat, lon);
+
+-- ============================================================================
+-- DT-GV DATEX II Passive Collector (NAP DGT Basque Country Situation Feed)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS dw.datex2_situations (
+    record_id             TEXT NOT NULL,
+    record_version        INTEGER NOT NULL,
+    captured_at           TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    creation_time         TIMESTAMP WITH TIME ZONE,
+    version_time          TIMESTAMP WITH TIME ZONE,
+    record_type           TEXT NOT NULL,
+    detail_subtype        TEXT,
+    road_number           TEXT,
+    province              TEXT,
+    municipality          TEXT,
+    latitude              DOUBLE PRECISION,
+    longitude             DOUBLE PRECISION,
+    length_affected_m     DOUBLE PRECISION,
+    lanes_restricted      INTEGER,
+    road_layout_effect    TEXT,
+    traffic_restriction   TEXT,
+    cause_description     TEXT,
+    impact_on_traffic     TEXT,
+    delays_type           TEXT,
+    PRIMARY KEY (record_id, record_version)
+);
+
+CREATE INDEX IF NOT EXISTS idx_datex2_situations_road
+    ON dw.datex2_situations (road_number);
+CREATE INDEX IF NOT EXISTS idx_datex2_situations_captured
+    ON dw.datex2_situations (captured_at DESC);

@@ -63,6 +63,17 @@ class TrafficIncidenceInput(BaseModel):
     precip_mm: float | None = Field(default=None, description="Precipitación horaria (mm)")
     precip_3h_mm: float | None = Field(default=None, description="Precipitación acumulada 3h (mm)")
     wind_gust_kmh: float | None = Field(default=None, description="Rachas de viento (km/h)")
+    # Optional offline OSM road geometry features
+    osm_highway: str | None = Field(
+        default=None, description="Tipo de vía OSM (motorway, trunk, ...)"
+    )
+    osm_lanes: float | None = Field(default=None, description="Carriles estimados en OSM")
+    osm_maxspeed: float | None = Field(default=None, description="Velocidad máxima OSM (km/h)")
+    osm_is_tunnel: float | None = Field(default=None, description="1 si el tramo está en túnel")
+    osm_is_bridge: float | None = Field(
+        default=None, description="1 si el tramo es puente/viaducto"
+    )
+    osm_is_link: float | None = Field(default=None, description="1 si es ramal/enlace")
 
 
 class ExplanationFactor(BaseModel):

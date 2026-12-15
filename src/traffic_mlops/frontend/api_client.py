@@ -276,6 +276,62 @@ def download_s3_image_bytes(s3_uri: str | None) -> bytes | None:
         return None
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def fetch_live_datex2_records() -> list[dict[str, Any]]:
+    """Fetch live Basque Government (DT-GV) DATEX II records from NAP DGT."""
+    try:
+        from traffic_mlops.ingestion.datex2_client import fetch_live_datex2_situations
+
+        return fetch_live_datex2_situations(url=settings.datex2_dtgv_url, timeout=12)
+    except Exception:
+        return []
+
+
+_OSM_CACHE: dict[str, Any] = {"index": None, "checked_at": 0.0}
+
+
+def get_osm_road_index():
+    """Load cached offline Basque Country OpenStreetMap road geometry index."""
+    import time
+
+    now = time.monotonic()
+    if _OSM_CACHE["index"] is None and (now - float(_OSM_CACHE["checked_at"])) >= 60.0:
+        from traffic_mlops.ingestion.osm_loader import OSMRoadIndex
+
+        _OSM_CACHE["index"] = OSMRoadIndex.from_engine(get_db_engine())
+        _OSM_CACHE["checked_at"] = now
+    return _OSM_CACHE["index"]
+
+
+def load_recent_snapshots(limit: int = 8) -> pd.DataFrame:
+    """Load latest automatic first-seen (t0) snapshot checks for UI visibility."""
+    try:
+        with get_db_engine().connect() as conn:
+            res = conn.execute(
+                text(
+                    """
+                    SELECT TO_CHAR(captured_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI')
+                               AS captura_utc,
+                           incidence_id AS id,
+                           incidence_type AS tipo,
+                           road AS carretera,
+                           province AS provincia,
+                           status AS estado,
+                           COALESCE(camera_name, '-') AS camara,
+                           vehicle_count AS vehiculos_t0,
+                           CASE WHEN notified_at IS NOT NULL THEN 'Sí' ELSE 'No' END AS notificado
+                    FROM dw.incidence_snapshots
+                    ORDER BY captured_at DESC
+                    LIMIT :lim
+                    """
+                ),
+                {"lim": int(limit)},
+            )
+            return pd.DataFrame([dict(r) for r in res.mappings().all()])
+    except Exception:
+        return pd.DataFrame()
+
+
 def load_monitoring_snapshot() -> dict[str, Any]:
     """Load warehouse counts, prediction latency stats, and drift runs from PostgreSQL."""
     with get_db_engine().connect() as conn:
@@ -292,16 +348,19 @@ def load_monitoring_snapshot() -> dict[str, Any]:
             )
         )
         counts_rows = [dict(r) for r in counts_res.mappings().all()]
-        try:
-            snap_count = int(
-                conn.execute(
-                    text("SELECT COUNT(*) FROM dw.incidence_snapshots WHERE status = 'captured'")
-                ).scalar()
-                or 0
-            )
-            counts_rows.append({"tabla": "dw.incidence_snapshots", "filas": snap_count})
-        except Exception:
-            pass
+        for extra_table, query_sql in (
+            (
+                "dw.incidence_snapshots",
+                "SELECT COUNT(*) FROM dw.incidence_snapshots WHERE status = 'captured'",
+            ),
+            ("dw.osm_road_segments", "SELECT COUNT(*) FROM dw.osm_road_segments"),
+            ("dw.datex2_situations", "SELECT COUNT(*) FROM dw.datex2_situations"),
+        ):
+            try:
+                cnt = int(conn.execute(text(query_sql)).scalar() or 0)
+                counts_rows.append({"tabla": extra_table, "filas": cnt})
+            except Exception:
+                pass
         counts_df = pd.DataFrame(counts_rows)
 
         avg_lat = float(

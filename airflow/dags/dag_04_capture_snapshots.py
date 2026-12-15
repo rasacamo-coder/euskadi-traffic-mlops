@@ -72,7 +72,16 @@ def capture_live_snapshots_dag() -> None:
         logger.info("DAG 04 snapshot capture result: %s", summary)
         return summary
 
+    @task(multiple_outputs=False)
+    def collect_datex2_situations() -> dict[str, Any]:
+        from traffic_mlops.ingestion.datex2_client import Datex2CollectorService
+
+        summary = Datex2CollectorService().collect_snapshot()
+        logger.info("DAG 04 DT-GV DATEX II snapshot result: %s", summary)
+        return summary
+
     capture_first_seen_snapshots()
+    collect_datex2_situations()
 
 
 capture_live_snapshots_dag()

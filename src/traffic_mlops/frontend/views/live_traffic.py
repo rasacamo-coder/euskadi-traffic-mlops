@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import html
 from typing import Any
 
 import pandas as pd
@@ -17,8 +18,11 @@ from traffic_mlops.frontend.api_client import (
     fetch_and_score_live_incidences,
     fetch_camera_analysis_by_id,
     fetch_incidence_explanation,
+    fetch_live_datex2_records,
     fetch_nearest_camera_analysis,
+    get_osm_road_index,
     load_incidence_snapshot,
+    load_recent_snapshots,
 )
 from traffic_mlops.frontend.styles import (
     SEVERITY_COLORS,
@@ -28,6 +32,11 @@ from traffic_mlops.frontend.styles import (
     probability_bars_html,
     severity_badge_html,
 )
+from traffic_mlops.ingestion.datex2_client import (
+    format_datex2_summary_es,
+    match_datex2_to_incidence,
+)
+from traffic_mlops.ingestion.osm_loader import format_osm_summary_es
 
 ROUTINE_TYPES = {"Puertos de montaña", "Vialidad invernal tramos"}
 SCOPE_OPTIONS = [
@@ -356,6 +365,8 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
         fetch_nearest_camera_analysis.clear()
         fetch_camera_analysis_by_id.clear()
         fetch_incidence_explanation.clear()
+        fetch_live_datex2_records.clear()
+        load_incidence_snapshot.clear()
         st.rerun()
 
     filtered = df.copy()
@@ -522,6 +533,43 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
         )
         xai_html = explanation_chips_html(xai_factors)
 
+        dx_records = fetch_live_datex2_records()
+        dx_match = match_datex2_to_incidence(
+            str(sel_row.get("Carretera") or ""),
+            sel_row.get("lat"),
+            sel_row.get("lon"),
+            str(sel_row.get("Provincia") or ""),
+            dx_records,
+        )
+        dx_txt = format_datex2_summary_es(dx_match)
+
+        osm_idx = get_osm_road_index()
+        osm_match = (
+            osm_idx.lookup(
+                sel_row.get("lat"),
+                sel_row.get("lon"),
+                road_clean=str(sel_row.get("Carretera") or ""),
+            )
+            if osm_idx is not None
+            else {}
+        )
+        osm_txt = format_osm_summary_es(osm_match)
+
+        context_lines: list[str] = []
+        if dx_txt:
+            context_lines.append(
+                f"<strong>Detalle oficial DT-GV (DATEX II):</strong> {html.escape(dx_txt)}"
+            )
+        if osm_txt:
+            context_lines.append(f"<strong>Geometría vía (OSM):</strong> {html.escape(osm_txt)}")
+        context_html = (
+            '<div class="info-callout" style="margin-top:0.55rem;font-size:0.8rem;">'
+            + "<br>".join(context_lines)
+            + "</div>"
+            if context_lines
+            else ""
+        )
+
         st.markdown(
             f"""
             <div class="section-card">
@@ -544,6 +592,7 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
                 Confianza del modelo: <strong>{conf_pct:.1f}%</strong> ({clue})
               </div>
               {bars_html}
+              {context_html}
               {xai_html}
             </div>
             """,
@@ -589,6 +638,16 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
         apply_clean_plotly_layout(fig_prov, height=230, legend_below=False)
         st.plotly_chart(fig_prov, width="stretch")
 
+    # Recent automatic first-seen (t0) snapshots log
+    recent_snaps = load_recent_snapshots(limit=8)
+    with st.expander("Últimas capturas automáticas (t0) y estado de aviso", expanded=False):
+        if recent_snaps.empty:
+            st.info(
+                "Sin capturas t0 registradas todavía. DAG `04_capture_live_snapshots` cada 10m."
+            )
+        else:
+            st.dataframe(recent_snaps, width="stretch", hide_index=True)
+
     # Full live table
     st.markdown("#### Listado en tiempo real y comparativa oficial vs predicho")
     cols = [
@@ -604,3 +663,7 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
         "Confianza (%)",
     ]
     st.dataframe(filtered[cols], width="stretch", hide_index=True)
+    st.caption(
+        "Atribución de datos: © OpenStreetMap contributors (ODbL) para geometría vial · "
+        "Open Data Euskadi / Trafikoa · NAP DGT (DT-GV DATEX II v1.0)."
+    )

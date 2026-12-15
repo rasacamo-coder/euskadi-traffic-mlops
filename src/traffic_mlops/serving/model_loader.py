@@ -45,6 +45,17 @@ SEMANTIC_FEATURE_GROUPS: list[tuple[str, list[str]]] = [
             "is_heavy_rain",
         ],
     ),
+    (
+        "Geometría vial (OSM)",
+        [
+            "osm_highway",
+            "osm_lanes",
+            "osm_maxspeed",
+            "osm_is_tunnel",
+            "osm_is_bridge",
+            "osm_is_link",
+        ],
+    ),
 ]
 
 _CATEGORICAL_NEUTRAL_VALUES: dict[str, str] = {
@@ -54,6 +65,7 @@ _CATEGORICAL_NEUTRAL_VALUES: dict[str, str] = {
     "road_clean": "OTRA",
     "direction_clean": "DESCONOCIDO",
     "time_slot": "dia",
+    "osm_highway": "DESCONOCIDO",
 }
 
 _DAY_NAMES_ES = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
@@ -169,6 +181,18 @@ def _format_group_value(group_label: str, feat_row: pd.Series) -> str:
         if pd.notna(wind) and float(wind) >= 40:
             parts.append(f"racha {float(wind):.0f} km/h")
         return " · ".join(parts) if parts else "Tiempo estable / N/D"
+    if group_label == "Geometría vial (OSM)":
+        hw = str(feat_row.get("osm_highway") or "-")
+        lanes = feat_row.get("osm_lanes")
+        spd = feat_row.get("osm_maxspeed")
+        parts_osm: list[str] = [hw] if hw and hw != "DESCONOCIDO" else []
+        if pd.notna(lanes):
+            parts_osm.append(f"{int(lanes)} carriles")
+        if pd.notna(spd):
+            parts_osm.append(f"{int(spd)} km/h")
+        if feat_row.get("osm_is_tunnel") == 1:
+            parts_osm.append("túnel")
+        return " · ".join(parts_osm) if parts_osm else "Sin cruce OSM"
     return "-"
 
 
@@ -248,6 +272,24 @@ class ServingState:
         self.feature_importances: dict[str, float] = {}
         self.loaded_at: str | None = None
         self._engine: Engine | None = None
+        self._osm_index: Any = None
+        self._osm_checked_at: float = 0.0
+
+    def get_osm_index(self, refresh: bool = False) -> Any:
+        """Lazily load cached OSMRoadIndex from dw.osm_road_segments (retries if empty)."""
+        import time
+
+        now = time.monotonic()
+        if refresh or (self._osm_index is None and (now - self._osm_checked_at) >= 60.0):
+            from traffic_mlops.ingestion.osm_loader import OSMRoadIndex
+
+            with self.lock:
+                if refresh or (
+                    self._osm_index is None and (time.monotonic() - self._osm_checked_at) >= 60.0
+                ):
+                    self._osm_index = OSMRoadIndex.from_engine(self.engine)
+                    self._osm_checked_at = time.monotonic()
+        return self._osm_index
 
     @property
     def is_loaded(self) -> bool:
@@ -286,6 +328,7 @@ class ServingState:
                 self.metrics = {k: float(v) for k, v in run.data.metrics.items()}
                 self.feature_importances = importances
                 self.loaded_at = datetime.now(UTC).isoformat()
+            self.get_osm_index(refresh=True)
 
             logger.info(
                 "Loaded model %s@%s (v%s, run_id=%s)",
