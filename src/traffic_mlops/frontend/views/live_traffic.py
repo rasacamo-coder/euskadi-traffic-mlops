@@ -554,7 +554,10 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
     geo = filtered.dropna(subset=["lat", "lon"]).reset_index(drop=True)
     inspect_df = geo if not geo.empty else filtered
     keys_list = inspect_df["inc_key"].tolist()
-    if keys_list and st.session_state.get("inc_selector") not in keys_list:
+    pending_inc = st.session_state.pop("pending_inc_selector", None)
+    if pending_inc and pending_inc in keys_list:
+        st.session_state["inc_selector"] = pending_inc
+    elif keys_list and st.session_state.get("inc_selector") not in keys_list:
         st.session_state["inc_selector"] = _pick_default_inc_key(inspect_df)
 
     # Row 2: Height-matched Geospatial + XAI Diagnostics Bento Pair (NO photos here)
@@ -587,12 +590,14 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
                     "el diagnóstico XAI y la estación visual inferior."
                 )
                 clicked_token = _extract_clicked_token(event)
-                if clicked_token and clicked_token != st.session_state.get("last_map_token"):
+                if clicked_token is None:
+                    st.session_state["last_map_token"] = None
+                elif clicked_token != st.session_state.get("last_map_token"):
                     st.session_state["last_map_token"] = clicked_token
                     if clicked_token.startswith("inc:"):
                         inc_k = clicked_token.split("inc:", 1)[1]
                         if inc_k in set(geo["inc_key"].tolist()):
-                            st.session_state["inc_selector"] = inc_k
+                            st.session_state["pending_inc_selector"] = inc_k
                             st.session_state["selected_cam_override"] = None
                             st.rerun()
                     elif clicked_token.startswith("cam:"):
@@ -768,13 +773,15 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
             key="live_table_sel",
         )
         picked_idx = _extract_selected_row_idx(table_event)
-        if picked_idx is not None and 0 <= picked_idx < len(filtered):
+        if picked_idx is None:
+            st.session_state["last_table_token"] = None
+        elif 0 <= picked_idx < len(filtered):
             picked_key = str(filtered.iloc[picked_idx]["inc_key"])
             if picked_key != st.session_state.get("last_table_token") and picked_key in set(
                 keys_list
             ):
                 st.session_state["last_table_token"] = picked_key
-                st.session_state["inc_selector"] = picked_key
+                st.session_state["pending_inc_selector"] = picked_key
                 st.session_state["selected_cam_override"] = None
                 st.rerun()
 
