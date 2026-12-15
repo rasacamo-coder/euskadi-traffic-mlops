@@ -30,6 +30,7 @@ from traffic_mlops.frontend.styles import (
     context_applied_html,
     explanation_tornado_html,
     img_data_uri_html,
+    open_hd_photo_dialog,
     probability_bars_html,
     severity_badge_html,
 )
@@ -39,7 +40,14 @@ from traffic_mlops.ingestion.datex2_client import (
 )
 from traffic_mlops.ingestion.osm_loader import format_osm_summary_es
 
-SCOPE_CHOICES = ["Imprevistos", "Accidentes", "Con cámara", "Con obras"]
+WORK_AND_CONGESTION_TYPES = {"Obras", "Retención", "Otras incidencias", "Evento"}
+SCOPE_CHOICES = [
+    "Imprevistos",
+    "Accidentes",
+    "Obras y otros",
+    "Todos con cámara",
+    "Con riesgo",
+]
 PROV_CHOICES = ["Todas", "BIZKAIA", "GIPUZKOA", "ARABA"]
 PROV_LABELS = {"Todas": "Euskadi", "BIZKAIA": "Bizkaia", "GIPUZKOA": "Gipuzkoa", "ARABA": "Araba"}
 
@@ -322,6 +330,80 @@ def _render_evidence_panel(row: pd.Series) -> None:
                 unsafe_allow_html=True,
             )
 
+        # Preload available image buffers so HD dialog and inline columns stay consistent
+        t0_orig_b = download_s3_image_bytes(snapshot.get("original_s3_uri")) if snapshot else None
+        t0_yolo_b = download_s3_image_bytes(snapshot.get("annotated_s3_uri")) if snapshot else None
+        live_orig_b64 = cam_data.get("original_image_b64") if live_found else None
+        live_yolo_b64 = cam_data.get("annotated_image_b64") if live_found else None
+        live_orig_b = base64.b64decode(live_orig_b64) if live_orig_b64 else None
+        live_yolo_b = base64.b64decode(live_yolo_b64) if live_yolo_b64 else None
+
+        hd_frames: list[tuple[str, bytes, str]] = []
+        if t0_yolo_b and snapshot:
+            hd_frames.append(
+                (
+                    "Inicio t0 · YOLOv8n",
+                    t0_yolo_b,
+                    f"Captura inicial t0 ({_format_madrid_ts(snapshot.get('captured_at'))}) · "
+                    f"{int(snapshot.get('vehicle_count') or 0)} vehículos",
+                )
+            )
+        if t0_orig_b and snapshot:
+            hd_frames.append(
+                (
+                    "Inicio t0 · Original",
+                    t0_orig_b,
+                    f"Imagen original t0 sin anotaciones "
+                    f"({_format_madrid_ts(snapshot.get('captured_at'))})",
+                )
+            )
+        if live_yolo_b:
+            hd_frames.append(
+                (
+                    "Directo · YOLOv8n",
+                    live_yolo_b,
+                    f"Directo CCTV · {int(live_yolo.get('vehicle_count') or 0)} vehículos "
+                    f"({live_labels.get('trafico') or '-'})",
+                )
+            )
+        if live_orig_b:
+            hd_frames.append(
+                (
+                    "Directo · Original",
+                    live_orig_b,
+                    "Directo CCTV original sin etiquetas",
+                )
+            )
+
+        t0_best = t0_yolo_b or t0_orig_b
+        live_best = live_yolo_b or live_orig_b
+        compare_pair: tuple[tuple[str, bytes], tuple[str, bytes]] | None = None
+        if t0_best and live_best:
+            compare_pair = (
+                ("Captura inicial (t0)", t0_best),
+                ("Directo actual (YOLOv8n)", live_best),
+            )
+
+        cam_heading_name = str(
+            (snapshot.get("camera_name") if snapshot else None)
+            or (cam_data.get("camera_name") if live_found else None)
+            or row.get("nearest_cam_name")
+            or "Cámara CCTV"
+        )
+        hd_headline = (
+            f"{row.get('Tipo') or 'Incidencia'} · {row.get('Carretera') or '-'} "
+            f"({row.get('Provincia') or '-'})"
+        )
+        hd_subtitle = f"Cámara: {cam_heading_name} · Causa: {row.get('Causa') or '-'}"
+
+        def _zoom_idx(target_buf: bytes | None) -> int:
+            if target_buf is None:
+                return 0
+            for idx_f, (_lbl, buf, _cap) in enumerate(hd_frames):
+                if buf is target_buf:
+                    return idx_f
+            return 0
+
         # Photos & Telemetry
         if snapshot:
             mode = st.segmented_control(
@@ -341,78 +423,132 @@ def _render_evidence_panel(row: pd.Series) -> None:
 
             p_left, p_right = st.columns(2, gap="medium")
             if mode == "Comparativa (t0 vs Ahora)":
-                t0_bytes = download_s3_image_bytes(
-                    snapshot.get("annotated_s3_uri") or snapshot.get("original_s3_uri")
-                )
                 with p_left:
                     ts_t0 = _format_madrid_ts(snapshot.get("captured_at"))
                     st.caption(f"Cuando se registró (t0 · {ts_t0})")
-                    if t0_bytes:
+                    if t0_best:
                         st.markdown(
-                            img_data_uri_html(t0_bytes, height_px=265, alt="Captura inicial t0"),
+                            img_data_uri_html(t0_best, height_px=265, alt="Captura inicial t0"),
                             unsafe_allow_html=True,
                         )
+                        if st.button(
+                            "Ampliar foto t0 en HD",
+                            key=f"zoom_left_cmp_{inc_id}",
+                            width="stretch",
+                        ):
+                            open_hd_photo_dialog(
+                                headline=hd_headline,
+                                subtitle=hd_subtitle,
+                                frames=hd_frames,
+                                initial_index=_zoom_idx(t0_best),
+                                compare_pair=compare_pair,
+                            )
                     else:
                         st.info("Imagen t0 no disponible en MinIO.")
 
                 with p_right:
                     st.caption("Estado actual en directo (YOLOv8n)")
-                    live_b64 = (
-                        cam_data.get("annotated_image_b64") or cam_data.get("original_image_b64")
-                        if live_found
-                        else None
-                    )
-                    if live_b64:
+                    if live_best:
                         st.markdown(
-                            img_data_uri_html(
-                                base64.b64decode(live_b64), height_px=265, alt="Directo YOLO"
-                            ),
+                            img_data_uri_html(live_best, height_px=265, alt="Directo YOLO"),
                             unsafe_allow_html=True,
                         )
+                        if st.button(
+                            "Ampliar directo en HD",
+                            key=f"zoom_right_cmp_{inc_id}",
+                            width="stretch",
+                        ):
+                            open_hd_photo_dialog(
+                                headline=hd_headline,
+                                subtitle=hd_subtitle,
+                                frames=hd_frames,
+                                initial_index=_zoom_idx(live_best),
+                                compare_pair=compare_pair,
+                            )
                     else:
                         st.info("Imagen en directo no disponible ahora.")
 
             elif mode == "Inicio t0 (Original vs YOLO)":
-                orig_b = download_s3_image_bytes(snapshot.get("original_s3_uri"))
-                yolo_b = download_s3_image_bytes(snapshot.get("annotated_s3_uri"))
                 with p_left:
                     st.caption("Captura original sin etiquetas (t0)")
-                    if orig_b:
+                    if t0_orig_b:
                         st.markdown(
-                            img_data_uri_html(orig_b, height_px=265, alt="Original t0"),
+                            img_data_uri_html(t0_orig_b, height_px=265, alt="Original t0"),
                             unsafe_allow_html=True,
                         )
+                        if st.button(
+                            "Ampliar original t0 en HD",
+                            key=f"zoom_left_t0_{inc_id}",
+                            width="stretch",
+                        ):
+                            open_hd_photo_dialog(
+                                headline=hd_headline,
+                                subtitle=hd_subtitle,
+                                frames=hd_frames,
+                                initial_index=_zoom_idx(t0_orig_b),
+                                compare_pair=compare_pair,
+                            )
                 with p_right:
                     st.caption("Detecciones YOLOv8n (t0)")
-                    if yolo_b:
+                    if t0_yolo_b:
                         st.markdown(
-                            img_data_uri_html(yolo_b, height_px=265, alt="YOLO t0"),
+                            img_data_uri_html(t0_yolo_b, height_px=265, alt="YOLO t0"),
                             unsafe_allow_html=True,
                         )
+                        if st.button(
+                            "Ampliar YOLO t0 en HD",
+                            key=f"zoom_right_t0_{inc_id}",
+                            width="stretch",
+                        ):
+                            open_hd_photo_dialog(
+                                headline=hd_headline,
+                                subtitle=hd_subtitle,
+                                frames=hd_frames,
+                                initial_index=_zoom_idx(t0_yolo_b),
+                                compare_pair=compare_pair,
+                            )
 
             else:
-                orig_b64 = cam_data.get("original_image_b64") if live_found else None
-                yolo_b64 = cam_data.get("annotated_image_b64") if live_found else None
                 with p_left:
                     st.caption("Directo cámara original")
-                    if orig_b64:
+                    if live_orig_b:
                         st.markdown(
-                            img_data_uri_html(
-                                base64.b64decode(orig_b64), height_px=265, alt="Directo"
-                            ),
+                            img_data_uri_html(live_orig_b, height_px=265, alt="Directo"),
                             unsafe_allow_html=True,
                         )
+                        if st.button(
+                            "Ampliar directo original en HD",
+                            key=f"zoom_left_live_{inc_id}",
+                            width="stretch",
+                        ):
+                            open_hd_photo_dialog(
+                                headline=hd_headline,
+                                subtitle=hd_subtitle,
+                                frames=hd_frames,
+                                initial_index=_zoom_idx(live_orig_b),
+                                compare_pair=compare_pair,
+                            )
                     else:
                         st.info("Cámara sin imagen en directo ahora.")
                 with p_right:
                     st.caption("Directo con detecciones YOLOv8n")
-                    if yolo_b64:
+                    if live_yolo_b:
                         st.markdown(
-                            img_data_uri_html(
-                                base64.b64decode(yolo_b64), height_px=265, alt="Directo YOLO"
-                            ),
+                            img_data_uri_html(live_yolo_b, height_px=265, alt="Directo YOLO"),
                             unsafe_allow_html=True,
                         )
+                        if st.button(
+                            "Ampliar directo YOLO en HD",
+                            key=f"zoom_right_live_{inc_id}",
+                            width="stretch",
+                        ):
+                            open_hd_photo_dialog(
+                                headline=hd_headline,
+                                subtitle=hd_subtitle,
+                                frames=hd_frames,
+                                initial_index=_zoom_idx(live_yolo_b),
+                                compare_pair=compare_pair,
+                            )
 
             t0_v = int(snapshot.get("vehicle_count") or 0)
             now_v = str(int(live_yolo.get("vehicle_count") or 0)) if live_found else "-"
@@ -453,25 +589,43 @@ def _render_evidence_panel(row: pd.Series) -> None:
 
         if live_found:
             p_left, p_right = st.columns(2, gap="medium")
-            orig_b64 = cam_data.get("original_image_b64")
-            yolo_b64 = cam_data.get("annotated_image_b64")
             with p_left:
                 st.caption("Captura original CCTV")
-                if orig_b64:
+                if live_orig_b:
                     st.markdown(
-                        img_data_uri_html(base64.b64decode(orig_b64), height_px=265, alt="CCTV"),
+                        img_data_uri_html(live_orig_b, height_px=265, alt="CCTV"),
                         unsafe_allow_html=True,
                     )
+                    if st.button(
+                        "Ampliar foto original en HD",
+                        key=f"zoom_left_only_{inc_id}_{override_cam_id or 'auto'}",
+                        width="stretch",
+                    ):
+                        open_hd_photo_dialog(
+                            headline=hd_headline,
+                            subtitle=hd_subtitle,
+                            frames=hd_frames,
+                            initial_index=_zoom_idx(live_orig_b),
+                        )
             with p_right:
                 roi_txt = " (con enfoque ROI)" if live_yolo.get("roi_assisted") else ""
                 st.caption(f"Detecciones YOLOv8n{roi_txt}")
-                if yolo_b64:
+                if live_yolo_b:
                     st.markdown(
-                        img_data_uri_html(
-                            base64.b64decode(yolo_b64), height_px=265, alt="CCTV YOLO"
-                        ),
+                        img_data_uri_html(live_yolo_b, height_px=265, alt="CCTV YOLO"),
                         unsafe_allow_html=True,
                     )
+                    if st.button(
+                        "Ampliar detección YOLO en HD",
+                        key=f"zoom_right_only_{inc_id}_{override_cam_id or 'auto'}",
+                        width="stretch",
+                    ):
+                        open_hd_photo_dialog(
+                            headline=hd_headline,
+                            subtitle=hd_subtitle,
+                            frames=hd_frames,
+                            initial_index=_zoom_idx(live_yolo_b),
+                        )
 
             st.markdown(
                 f"""
@@ -523,10 +677,14 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
             st.session_state["pending_inc_selector"] = str(f_row["inc_key"])
             st.session_state["selected_cam_override"] = None
             st.session_state["cc_prov"] = "Todas"
-            if f_row["Tipo"] == "Accidente":
+            if f_row["Tipo"] in UNPLANNED_INCIDENCE_TYPES:
                 st.session_state["cc_scope"] = "Imprevistos"
-            elif f_row["Tipo"] not in UNPLANNED_INCIDENCE_TYPES:
-                st.session_state["cc_scope"] = "Con obras"
+            elif f_row["Tipo"] in WORK_AND_CONGESTION_TYPES:
+                st.session_state["cc_scope"] = "Obras y otros"
+            elif bool(f_row.get("has_camera")):
+                st.session_state["cc_scope"] = "Todos con cámara"
+            else:
+                st.session_state["cc_scope"] = "Con riesgo"
 
     if st.session_state.get("cc_scope") not in SCOPE_CHOICES:
         st.session_state["cc_scope"] = "Imprevistos"
@@ -535,16 +693,17 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
 
     active_prov = st.session_state.get("cc_prov", "Todas")
     prov_pool = df if active_prov == "Todas" else df[df["Provincia"] == active_prov]
-    unplanned_pool = prov_pool[prov_pool["Tipo"].isin(UNPLANNED_INCIDENCE_TYPES)]
+    in_domain_pool = prov_pool[~prov_pool["Tipo"].isin(ROUTINE_OOD_TYPES)]
     counts_map = {
-        "Imprevistos": int(len(unplanned_pool)),
+        "Imprevistos": int(prov_pool["Tipo"].isin(UNPLANNED_INCIDENCE_TYPES).sum()),
         "Accidentes": int((prov_pool["Tipo"] == "Accidente").sum()),
-        "Con cámara": int(unplanned_pool["has_camera"].sum()),
-        "Con obras": int((~prov_pool["Tipo"].isin(ROUTINE_OOD_TYPES)).sum()),
+        "Obras y otros": int(prov_pool["Tipo"].isin(WORK_AND_CONGESTION_TYPES).sum()),
+        "Todos con cámara": int(in_domain_pool["has_camera"].sum()),
+        "Con riesgo": int(in_domain_pool["Prediccion"].isin(["MEDIA", "ALTA"]).sum()),
     }
 
     # Row 1: Clean 1-click Filter Bar
-    f_quick, f_prov, f_btn = st.columns([2.35, 1.45, 0.55], vertical_alignment="center")
+    f_quick, f_prov, f_btn = st.columns([2.8, 1.25, 0.52], vertical_alignment="center")
     chosen_scope = f_quick.segmented_control(
         "Filtro operativo",
         SCOPE_CHOICES,
@@ -585,12 +744,15 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
         filtered = filtered[filtered["Tipo"].isin(UNPLANNED_INCIDENCE_TYPES)]
     elif sel_scope == "Accidentes":
         filtered = filtered[filtered["Tipo"] == "Accidente"]
-    elif sel_scope == "Con cámara":
-        filtered = filtered[
-            filtered["Tipo"].isin(UNPLANNED_INCIDENCE_TYPES) & filtered["has_camera"]
-        ]
+    elif sel_scope == "Obras y otros":
+        filtered = filtered[filtered["Tipo"].isin(WORK_AND_CONGESTION_TYPES)]
+    elif sel_scope == "Todos con cámara":
+        filtered = filtered[~filtered["Tipo"].isin(ROUTINE_OOD_TYPES) & filtered["has_camera"]]
     else:
-        filtered = filtered[~filtered["Tipo"].isin(ROUTINE_OOD_TYPES)]
+        filtered = filtered[
+            ~filtered["Tipo"].isin(ROUTINE_OOD_TYPES)
+            & filtered["Prediccion"].isin(["MEDIA", "ALTA"])
+        ]
     filtered = filtered.reset_index(drop=True)
 
     cams_df = fetch_active_cameras()
@@ -660,12 +822,23 @@ def render_live_traffic(model_info: dict[str, Any]) -> None:
                         if not bool(c_row.get("has_t0"))
                         else f"t0: {cam_name} · {veh_n} veh."
                     )
+                    c_pred = str(c_row.get("Prediccion") or "-")
+                    c_conf = float(c_row.get("Confianza (%)") or 0.0)
+                    c_color = SEVERITY_COLORS.get(c_pred, "#475569")
                     st.markdown(
                         f"""
                         <div class="capture-card" style="margin-top:0.35rem;">
                           <div style="display:flex;justify-content:space-between;
-                                      align-items:center;gap:0.3rem;">
-                            <span class="{badge_cls}">{html.escape(str(c_row["Tipo"]))}</span>
+                                      align-items:center;gap:0.3rem;flex-wrap:wrap;">
+                            <div style="display:flex;align-items:center;gap:0.28rem;">
+                              <span class="{badge_cls}">{html.escape(str(c_row["Tipo"]))}</span>
+                              <span style="font-size:0.64rem;font-weight:700;
+                                           padding:0.06rem 0.35rem;border-radius:4px;
+                                           background:{c_color}14;color:{c_color};
+                                           border:1px solid {c_color}44;">
+                                {html.escape(c_pred)} {c_conf:.0f}%
+                              </span>
+                            </div>
                             <span style="font-family:'JetBrains Mono',monospace;font-size:0.75rem;
                                          font-weight:700;color:#0f172a;">
                               {html.escape(str(c_row["Carretera"]))}

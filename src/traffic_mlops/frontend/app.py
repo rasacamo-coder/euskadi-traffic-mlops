@@ -63,6 +63,14 @@ elif ok_vision:
 else:
     vision_pill = status_pill_html("Visión YOLO no disponible", ok=False)
 
+# Handle optional deep-link ?inc=<incidence_id> once before resolving navigation
+raw_q_inc = st.query_params.get("inc")
+q_inc = str(raw_q_inc).strip() if raw_q_inc else ""
+if q_inc and q_inc != st.session_state.get("_handled_query_inc"):
+    st.session_state["_handled_query_inc"] = q_inc
+    st.session_state["focus_incidence_id"] = q_inc
+    st.session_state["nav_page"] = "Centro de Control"
+
 # Resolve target page before instantiating st.segmented_control
 requested_page = st.session_state.pop("nav_page", None)
 if requested_page in PAGES:

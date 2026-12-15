@@ -12,11 +12,14 @@ from traffic_mlops.frontend.api_client import (
     download_s3_image_bytes,
     load_monitoring_snapshot,
     load_valid_snapshots_map,
+    score_snapshot_cards,
 )
 from traffic_mlops.frontend.styles import (
+    SEVERITY_COLORS,
     hero_banner_html,
     img_data_uri_html,
     kpi_card_html,
+    open_hd_photo_dialog,
 )
 
 
@@ -59,6 +62,7 @@ def render_home(
     cams_n = int(vh.get("active_cameras") or vh.get("cameras_cached") or 0)
 
     counts_map: dict[str, int] = {}
+    snap: dict[str, Any] = {}
     try:
         snap = load_monitoring_snapshot()
         counts_df = snap.get("counts")
@@ -66,6 +70,7 @@ def render_home(
             counts_map = {str(r["tabla"]): int(r["filas"]) for _, r in counts_df.iterrows()}
     except Exception:
         counts_map = {}
+        snap = {}
 
     k1, k2, k3, k4 = st.columns(4)
     k1.markdown(
@@ -110,10 +115,13 @@ def render_home(
             reverse=True,
         )[:3]
 
+        snap_preds = score_snapshot_cards(
+            tuple(str(s.get("incidence_id") or "") for s in sorted_snaps)
+        )
         st.markdown("#### Últimos accidentes e imprevistos captados en cámara (t0)")
         st.caption(
             "El sistema fotografía automáticamente la cámara más cercana en el instante de alta "
-            "del aviso para comprobar si hay retención o vehículos implicados."
+            "del aviso para contrastar el triaje ML con la afectación real en calzada."
         )
         g_cols = st.columns(len(sorted_snaps), gap="medium")
         for col, item in zip(g_cols, sorted_snaps, strict=False):
@@ -131,13 +139,28 @@ def render_home(
                     veh = int(item.get("vehicle_count") or 0)
                     ts_txt = _format_madrid_ts(item.get("captured_at"))
 
-                    img_bytes = download_s3_image_bytes(
-                        item.get("annotated_s3_uri") or item.get("original_s3_uri")
-                    )
+                    ann_bytes = download_s3_image_bytes(item.get("annotated_s3_uri"))
+                    orig_bytes = download_s3_image_bytes(item.get("original_s3_uri"))
+                    img_bytes = ann_bytes or orig_bytes
                     if img_bytes:
                         st.markdown(
                             img_data_uri_html(img_bytes, height_px=175, alt=f"{road} {cam}"),
                             unsafe_allow_html=True,
+                        )
+
+                    pred_info = snap_preds.get(inc_id) or {}
+                    pred_sev = str(pred_info.get("predicted_severity") or "")
+                    conf_pct = pred_info.get("confidence_pct")
+                    ml_badge_html = ""
+                    if pred_sev:
+                        ml_color = SEVERITY_COLORS.get(pred_sev, "#475569")
+                        conf_s = f" {conf_pct:.0f}%" if conf_pct is not None else ""
+                        ml_badge_html = (
+                            f'<span style="font-size:0.66rem;font-weight:700;'
+                            f"padding:0.08rem 0.42rem;border-radius:5px;"
+                            f"background:{ml_color}14;color:{ml_color};"
+                            f'border:1px solid {ml_color}44;">'
+                            f"IA: {html.escape(pred_sev)}{html.escape(conf_s)}</span>"
                         )
 
                     dist_txt = f"a {dist} km" if dist is not None else ""
@@ -145,8 +168,11 @@ def render_home(
                         f"""
                         <div style="margin-top:0.5rem;">
                           <div style="display:flex;justify-content:space-between;align-items:center;
-                                      gap:0.4rem;">
-                            <span class="{badge_cls}">{html.escape(inc_type)}</span>
+                                      gap:0.35rem;flex-wrap:wrap;">
+                            <div style="display:flex;align-items:center;gap:0.3rem;flex-wrap:wrap;">
+                              <span class="{badge_cls}">{html.escape(inc_type)}</span>
+                              {ml_badge_html}
+                            </div>
                             <span style="font-size:0.74rem;color:#64748b;">
                               {html.escape(ts_txt)}
                             </span>
@@ -163,9 +189,46 @@ def render_home(
                         """,
                         unsafe_allow_html=True,
                     )
-                    if st.button(
-                        "Ver afectación en Centro de Control",
+                    b_zoom, b_ctrl = st.columns([0.92, 1.28], gap="small")
+                    if b_zoom.button(
+                        "Ampliar HD",
+                        key=f"home_zoom_{inc_id}",
+                        disabled=img_bytes is None,
+                        width="stretch",
+                    ):
+                        hd_frames: list[tuple[str, bytes, str]] = []
+                        if ann_bytes:
+                            cam_name_hd = item.get("camera_name") or cam
+                            hd_frames.append(
+                                (
+                                    "Captura t0 · YOLOv8n",
+                                    ann_bytes,
+                                    f"t0 ({ts_txt}) · {cam_name_hd} · {veh} veh.",
+                                )
+                            )
+                        if orig_bytes:
+                            hd_frames.append(
+                                (
+                                    "Captura t0 · Original",
+                                    orig_bytes,
+                                    f"Imagen original CCTV sin etiquetas ({ts_txt})",
+                                )
+                            )
+                        open_hd_photo_dialog(
+                            headline=(
+                                f"{item.get('incidence_type')} · {item.get('road')} "
+                                f"({item.get('province')})"
+                            ),
+                            subtitle=(
+                                f"Cámara {item.get('camera_name') or '-'} {dist_txt} · "
+                                f"Vehículos en t0: {veh}"
+                            ),
+                            frames=hd_frames,
+                        )
+                    if b_ctrl.button(
+                        "Abrir en Control",
                         key=f"home_inspect_{inc_id}",
+                        type="primary",
                         width="stretch",
                     ):
                         st.session_state["focus_incidence_id"] = inc_id
@@ -231,13 +294,45 @@ def render_home(
             | **ALTA** | Rojo / Negro / Cerrado | Retención grave, desvío o corte total |
             """
         )
+        drift_df = snap.get("drift")
+        if drift_df is not None and not drift_df.empty:
+            latest_d = drift_df.iloc[0]
+            d_flag = "Drift activo" if bool(latest_d.get("drift")) else "Sin Drift"
+            d_cols = str(latest_d.get("columnas") or "-")
+            d_jsd = latest_d.get("drift_pred")
+            drift_summary = f"{d_flag} · {d_cols} vars · JSD pred. {d_jsd}"
+        else:
+            drift_summary = "Pendiente de evaluación"
+
+        avg_lat = float(snap.get("avg_latency_ms") or 0.0)
+        algo = html.escape(str(model_info.get("algorithm") or "random_forest"))
+        pred_logs = int(counts_map.get("monitoring.prediction_logs", 0))
+        pred_logs_str = f"{pred_logs:,}".replace(",", ".")
+
         st.markdown(
-            """
-            <div class="info-callout" style="margin-top:0.5rem;">
-              <strong>Cómo leer los factores XAI:</strong> las barras hacia la derecha
-              (<strong>refuerza →</strong>) muestran qué variables empujan hacia esa severidad;
-              las barras hacia la izquierda (<strong>← modera</strong>) indican factores que
-              reducen el riesgo estimado.
+            f"""
+            <div class="section-card" style="margin-top:0.55rem;">
+              <div class="section-title" style="margin-bottom:0.25rem;">
+                Salud del ciclo MLOps y tesis multimodal
+              </div>
+              <p style="margin:0;color:#475569;font-size:0.79rem;line-height:1.45;">
+                Al registrarse un aviso (<strong>t0</strong>) aún no existe etiqueta oficial:
+                el modelo tabular estima la severidad y explica sus factores
+                (<strong>XAI</strong>), mientras <strong>YOLOv8n</strong> contrasta la afectación
+                física en la cámara pública.
+              </p>
+              <div class="mlops-thesis-grid">
+                <div class="mlops-thesis-item">
+                  <strong>@champion v{html.escape(str(model_ver))}</strong> ({algo})<br>
+                  <span style="color:#64748b;">{html.escape(cv_txt)}</span>
+                </div>
+                <div class="mlops-thesis-item">
+                  <strong>Evidently &amp; FastAPI</strong><br>
+                  <span style="color:#64748b;">
+                    {html.escape(drift_summary)} · {pred_logs_str} logs ({avg_lat:.1f} ms)
+                  </span>
+                </div>
+              </div>
             </div>
             """,
             unsafe_allow_html=True,

@@ -291,20 +291,97 @@ def _attach_camera_and_snapshot_evidence(
     out["Evidencia CCTV"] = ev_label_col
 
     is_acc = out["Tipo"] == "Accidente"
+    is_risk = out["Prediccion"].isin(["ALTA", "MEDIA"])
     out["_p1"] = (is_acc & out["has_t0"]).astype(int)
     out["_p2"] = (is_acc & out["has_camera"]).astype(int)
     out["_p3"] = out["has_t0"].astype(int)
-    out["_p4"] = out["has_camera"].astype(int)
-    out["_p5"] = is_acc.astype(int)
-    out["_p6"] = out["Prediccion"].isin(["ALTA", "MEDIA"]).astype(int)
+    out["_p4"] = (out["has_camera"] & is_risk).astype(int)
+    out["_p5"] = out["has_camera"].astype(int)
+    out["_p6"] = is_acc.astype(int)
+    out["_p7"] = is_risk.astype(int)
     out = (
         out.sort_values(
-            by=["_p1", "t0_vehicles", "_p2", "_p3", "_p4", "_p5", "_p6"],
+            by=["_p1", "t0_vehicles", "_p2", "_p3", "_p4", "_p5", "_p6", "_p7"],
             ascending=False,
         )
-        .drop(columns=["_p1", "_p2", "_p3", "_p4", "_p5", "_p6"])
+        .drop(columns=["_p1", "_p2", "_p3", "_p4", "_p5", "_p6", "_p7"])
         .reset_index(drop=True)
     )
+    return out
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def score_snapshot_cards(incidence_ids: tuple[str, ...]) -> dict[str, dict[str, Any]]:
+    """Batch-score a small list of t0 snapshot incidence IDs for ML badges on Home gallery."""
+    clean_ids = [str(cid).strip() for cid in incidence_ids if str(cid).strip()]
+    if not clean_ids:
+        return {}
+
+    raw_records = _recover_recent_captured_incidences(clean_ids)
+    by_id = {str(r.get("incidenceId") or "").strip(): r for r in raw_records}
+    snaps_map = load_valid_snapshots_map()
+
+    payload_items: list[dict[str, Any]] = []
+    ordered_ids: list[str] = []
+    for cid in clean_ids:
+        rec = by_id.get(cid)
+        snap = snaps_map.get(cid)
+        if rec is not None:
+            lat, lon = clean_coordinates(rec.get("latitude"), rec.get("longitude"))
+            sd = rec.get("startDate")
+            payload_items.append(
+                {
+                    "incidence_type": normalize_incidence_type(rec.get("incidenceType")),
+                    "cause": str(rec.get("cause") or "Desconocida"),
+                    "province": normalize_province(rec.get("province")),
+                    "road": normalize_road(rec.get("road")),
+                    "city_town": rec.get("cityTown"),
+                    "direction": rec.get("direction") or "DESCONOCIDO",
+                    "latitude": None if pd.isna(lat) else float(lat),
+                    "longitude": None if pd.isna(lon) else float(lon),
+                    "pk_start": float(rec["pkStart"]) if rec.get("pkStart") else None,
+                    "pk_end": float(rec["pkEnd"]) if rec.get("pkEnd") else None,
+                    "start_date": sd,
+                    "request_source": "streamlit_home",
+                    "include_explanation": False,
+                }
+            )
+            ordered_ids.append(cid)
+        elif snap is not None:
+            inc_start = snap.get("incidence_start") or snap.get("captured_at")
+            payload_items.append(
+                {
+                    "incidence_type": normalize_incidence_type(snap.get("incidence_type")),
+                    "cause": "Desconocida",
+                    "province": normalize_province(snap.get("province")),
+                    "road": normalize_road(snap.get("road")),
+                    "start_date": (
+                        inc_start.isoformat() if hasattr(inc_start, "isoformat") else inc_start
+                    ),
+                    "request_source": "streamlit_home",
+                    "include_explanation": False,
+                }
+            )
+            ordered_ids.append(cid)
+
+    if not payload_items:
+        return {}
+
+    ok, resp = call_api(
+        "/predict/batch",
+        method="POST",
+        payload={"incidences": payload_items},
+        timeout=15,
+    )
+    if not ok or not isinstance(resp, dict):
+        return {}
+
+    out: dict[str, dict[str, Any]] = {}
+    for cid, pred in zip(ordered_ids, resp.get("predictions") or [], strict=False):
+        out[cid] = {
+            "predicted_severity": str(pred.get("predicted_severity") or "-"),
+            "confidence_pct": round(float(pred.get("confidence", 0.0)) * 100.0, 1),
+        }
     return out
 
 

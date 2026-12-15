@@ -120,7 +120,7 @@ def test_capture_new_incidences_filters_captures_and_dedupes(monkeypatch) -> Non
     monkeypatch.setattr(snap_mod.requests, "get", _fake_get)
 
     service = SnapshotCaptureService(
-        settings=Settings(),
+        settings=Settings(telegram_bot_token="", telegram_chat_id="", alert_webhook_url=""),
         engine=engine,
         s3_client=s3,
         traffic_client=traffic_client,
@@ -161,3 +161,91 @@ def test_capture_new_incidences_filters_captures_and_dedupes(monkeypatch) -> Non
     assert summary_2["already_seen"] == 2
     assert summary_2["attempted"] == 1
     assert summary_2["errors"] == 1
+
+
+def test_capture_high_impact_roadwork_and_option2_alert(monkeypatch) -> None:
+    engine = _sqlite_dw_engine()
+    s3 = _mock_s3()
+    jpg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0MOCKJPEG").decode("ascii")
+
+    sample_incidences = [
+        {
+            "incidenceId": "INC-OBRA-MEDIA",
+            "incidenceType": "Obras",
+            "incidenceLevel": "Amarillo",
+            "province": "BIZKAIA",
+            "road": "BI-637",
+            "cityTown": "Leioa",
+            "latitude": 43.321,
+            "longitude": -2.994,
+        },
+        {
+            "incidenceId": "INC-OBRA-BAJA",
+            "incidenceType": "Obras",
+            "incidenceLevel": "Blanco",
+            "province": "BIZKAIA",
+            "road": "A-8",
+            "latitude": 43.250,
+            "longitude": -2.950,
+        },
+    ]
+
+    traffic_client = MagicMock()
+    traffic_client.fetch_incidences_by_date.return_value = sample_incidences
+
+    def _fake_get(url, params=None, timeout=20):
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {
+            "found": True,
+            "camera_id": "303",
+            "camera_name": "Entrada Tunel Leioa",
+            "distance_km": 0.63,
+            "yolo": {"vehicle_count": 9, "cars": 7, "heavy_vehicles": 2},
+            "labels": {"trafico": "Denso", "luz": "Dia", "visibilidad": "Buena"},
+            "original_image_b64": jpg_b64,
+            "annotated_image_b64": jpg_b64,
+        }
+        return resp
+
+    def _fake_post(url, json=None, timeout=5):
+        resp = MagicMock()
+        resp.ok = True
+        resp.json.return_value = {
+            "predicted_severity": "MEDIA",
+            "confidence": 0.72,
+            "explanation": [{"feature": "Causa reportada", "value": "Obras", "impact": 0.14}],
+        }
+        return resp
+
+    monkeypatch.setattr(snap_mod.requests, "get", _fake_get)
+    monkeypatch.setattr(snap_mod.requests, "post", _fake_post)
+
+    notifier = MagicMock()
+    notifier.has_telegram = True
+    notifier.has_webhook = False
+    notifier.notify_new_incidence.return_value = {"sent": True, "channels": ["telegram"]}
+
+    cfg = Settings(
+        telegram_bot_token="123:TOK",
+        telegram_chat_id="999",
+        alert_high_severity_congestions=True,
+        alert_min_yolo_vehicles=6,
+    )
+    service = SnapshotCaptureService(
+        settings=cfg,
+        engine=engine,
+        s3_client=s3,
+        traffic_client=traffic_client,
+        notifier=notifier,
+    )
+    summary = service.capture_new_incidences(max_km=3.0, retention_days=30)
+
+    assert summary["eligible"] == 1  # Captures Amarillo Obras, skips Blanco Obras
+    assert summary["captured"] == 1
+    assert summary["notified"] == 1
+    notifier.notify_new_incidence.assert_called_once()
+    ctx_arg = notifier.notify_new_incidence.call_args[0][0]
+    assert ctx_arg["incidence_id"] == "INC-OBRA-MEDIA"
+    assert ctx_arg["vehicle_count"] == 9
+    assert ctx_arg["official_severity"] == "MEDIA"

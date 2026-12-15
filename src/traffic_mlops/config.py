@@ -53,6 +53,8 @@ class Settings(BaseSettings):
     telegram_chat_id: str = ""
     alert_webhook_url: str = ""
     alert_incidence_types: str = "Accidente"
+    alert_high_severity_congestions: bool = True
+    alert_min_yolo_vehicles: int = 6
 
     # Public browser URLs exposed in UI chips & alert links
     public_frontend_url: str = "http://localhost:8501"

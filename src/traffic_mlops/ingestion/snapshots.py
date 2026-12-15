@@ -25,8 +25,11 @@ from traffic_mlops.features.preprocessing import (
     normalize_incidence_type,
     normalize_province,
     normalize_road,
+    normalize_severity_level,
 )
 from traffic_mlops.ingestion.api_client import EuskadiTrafficClient
+
+_ROUTINE_SNAPSHOT_EXCLUDED = {"Puertos de montaña", "Vialidad invernal tramos"}
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s - %(message)s")
@@ -261,7 +264,7 @@ class SnapshotCaptureService:
 
     def capture_new_incidences(
         self,
-        max_pages: int = 30,
+        max_pages: int = 35,
         max_km: float = 3.0,
         max_captures_per_run: int = 25,
         unplanned_only: bool = True,
@@ -276,8 +279,15 @@ class SnapshotCaptureService:
             eligible: list[dict[str, Any]] = []
             for item in raw_items:
                 inc_type = normalize_incidence_type(item.get("incidenceType"))
-                if unplanned_only and inc_type not in UNPLANNED_INCIDENCE_TYPES:
-                    continue
+                official_sev = normalize_severity_level(item.get("incidenceLevel"))
+                if unplanned_only:
+                    is_unplanned = inc_type in UNPLANNED_INCIDENCE_TYPES
+                    is_impactful = inc_type not in _ROUTINE_SNAPSHOT_EXCLUDED and official_sev in {
+                        "MEDIA",
+                        "ALTA",
+                    }
+                    if not (is_unplanned or is_impactful):
+                        continue
                 lat, lon = clean_coordinates(item.get("latitude"), item.get("longitude"))
                 if pd.isna(lat) or pd.isna(lon):
                     continue
@@ -290,6 +300,8 @@ class SnapshotCaptureService:
                         "city_town": item.get("cityTown"),
                         "direction": item.get("direction") or "DESCONOCIDO",
                         "cause": item.get("cause"),
+                        "official_severity": official_sev,
+                        "official_level": item.get("incidenceLevel"),
                         "incidence_start": _parse_start_ts(item.get("startDate")),
                         "raw_start_date": item.get("startDate"),
                         "lat": float(lat),
@@ -301,15 +313,13 @@ class SnapshotCaptureService:
             pending = [c for c in eligible if c["incidence_id"] not in seen_ids]
             batch = pending[: max(0, int(max_captures_per_run))]
 
-            from traffic_mlops.notifications.alerts import AlertNotifier
+            from traffic_mlops.notifications.alerts import AlertNotifier, should_send_alert
 
             notifier = self._notifier or AlertNotifier(self.settings)
             alerts_enabled = notifier.has_telegram or notifier.has_webhook
             datex2_records: list[dict[str, Any]] = []
             osm_index: Any = None
-            if alerts_enabled and any(
-                c["incidence_type"] in self.settings.alert_incidence_type_set for c in batch
-            ):
+            if alerts_enabled and batch:
                 try:
                     from traffic_mlops.ingestion.datex2_client import fetch_live_datex2_situations
 
@@ -417,14 +427,16 @@ class SnapshotCaptureService:
                     }
                     no_camera += 1
 
-                if (
-                    alerts_enabled
-                    and item["incidence_type"] in self.settings.alert_incidence_type_set
-                ):
+                if alerts_enabled and item["incidence_type"] not in _ROUTINE_SNAPSHOT_EXCLUDED:
                     alert_ctx = {
                         **row_entry,
                         "city_town": item.get("city_town"),
                         "cause": item.get("cause"),
+                        "direction": item.get("direction"),
+                        "official_severity": item.get("official_severity"),
+                        "official_level": item.get("official_level"),
+                        "lat": item["lat"],
+                        "lon": item["lon"],
                     }
                     try:
                         api_base = self.settings.api_base_url.rstrip("/")
@@ -452,30 +464,35 @@ class SnapshotCaptureService:
                                 alert_ctx["xai_top_factor"] = f"{f0['feature']}: {f0['value']}"
                     except Exception as exc:
                         logger.debug("Snapshot alert FastAPI scoring skipped: %s", exc)
-                    if datex2_records:
-                        from traffic_mlops.ingestion.datex2_client import (
-                            format_datex2_summary_es,
-                            match_datex2_to_incidence,
+
+                    will_notify, _ = should_send_alert(alert_ctx, self.settings)
+                    if will_notify:
+                        if datex2_records:
+                            from traffic_mlops.ingestion.datex2_client import (
+                                format_datex2_summary_es,
+                                match_datex2_to_incidence,
+                            )
+
+                            dx_match = match_datex2_to_incidence(
+                                item["road"],
+                                item["lat"],
+                                item["lon"],
+                                item["province"],
+                                datex2_records,
+                            )
+                            alert_ctx["datex2_summary"] = format_datex2_summary_es(dx_match)
+                        if osm_index is not None:
+                            from traffic_mlops.ingestion.osm_loader import format_osm_summary_es
+
+                            osm_match = osm_index.lookup(item["lat"], item["lon"], item["road"])
+                            alert_ctx["osm_summary"] = format_osm_summary_es(osm_match)
+
+                        alert_res = notifier.notify_new_incidence(
+                            alert_ctx, yolo_jpeg_bytes=yolo_bytes
                         )
-
-                        dx_match = match_datex2_to_incidence(
-                            item["road"],
-                            item["lat"],
-                            item["lon"],
-                            item["province"],
-                            datex2_records,
-                        )
-                        alert_ctx["datex2_summary"] = format_datex2_summary_es(dx_match)
-                    if osm_index is not None:
-                        from traffic_mlops.ingestion.osm_loader import format_osm_summary_es
-
-                        osm_match = osm_index.lookup(item["lat"], item["lon"], item["road"])
-                        alert_ctx["osm_summary"] = format_osm_summary_es(osm_match)
-
-                    alert_res = notifier.notify_new_incidence(alert_ctx, yolo_jpeg_bytes=yolo_bytes)
-                    if alert_res.get("sent"):
-                        row_entry["notified_at"] = datetime.now(UTC)
-                        notified += 1
+                        if alert_res.get("sent"):
+                            row_entry["notified_at"] = datetime.now(UTC)
+                            notified += 1
 
                 rows_to_persist.append(row_entry)
 
@@ -505,7 +522,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Capture first-seen CCTV snapshots for new alerts."
     )
-    parser.add_argument("--max-pages", type=int, default=30)
+    parser.add_argument("--max-pages", type=int, default=35)
     parser.add_argument("--max-km", type=float, default=3.0)
     parser.add_argument("--max-captures", type=int, default=25)
     parser.add_argument("--include-all-types", action="store_true")

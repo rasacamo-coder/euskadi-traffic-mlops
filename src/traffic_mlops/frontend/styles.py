@@ -458,6 +458,52 @@ EDITORIAL_CSS = """
         font-size: 0.67rem;
         color: #64748b;
     }
+    .xai-help {
+        margin-top: 0.35rem;
+    }
+    .xai-help summary {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.25rem;
+        font-size: 0.72rem;
+        font-weight: 600;
+        color: #1d4ed8;
+        cursor: pointer;
+        user-select: none;
+        list-style: none;
+    }
+    .xai-help summary::-webkit-details-marker {
+        display: none;
+    }
+    .xai-help summary:hover {
+        text-decoration: underline;
+    }
+    .xai-help-body {
+        margin-top: 0.32rem;
+        padding: 0.48rem 0.65rem;
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-left: 3px solid #2563eb;
+        border-radius: 7px;
+        font-size: 0.74rem;
+        color: #334155;
+        line-height: 1.44;
+    }
+    .mlops-thesis-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 0.45rem;
+        margin-top: 0.45rem;
+    }
+    .mlops-thesis-item {
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 8px;
+        padding: 0.45rem 0.6rem;
+        font-size: 0.76rem;
+        color: #1e293b;
+        line-height: 1.38;
+    }
     .tornado-row {
         display: grid;
         grid-template-columns: minmax(0, 1.35fr) 0.95fr 62px;
@@ -703,8 +749,71 @@ def explanation_tornado_html(
         '<div class="xai-legend">← modera &nbsp;|&nbsp; refuerza →</div>'
         "</div>"
         f"{''.join(rows_html)}"
+        '<details class="xai-help">'
+        "<summary>¿Cómo leer este gráfico?</summary>"
+        '<div class="xai-help-body">'
+        "<strong>Barras a la derecha (+pp, refuerza →):</strong> variables presentes en este "
+        "aviso (causa, lluvia, hora, carriles OSM o vía) que aumentan la probabilidad de la "
+        "severidad estimada respecto a un aviso neutro.<br>"
+        "<strong>Barras a la izquierda (-pp, ← modera):</strong> factores del contexto que "
+        "contienen o reducen dicho riesgo.<br>"
+        "<strong>Unidad (pp):</strong> variación local en puntos porcentuales del modelo "
+        "<code>@champion</code> mediante análisis de sensibilidad por oclusión."
+        "</div>"
+        "</details>"
         "</div>"
     )
+
+
+@st.dialog("Vista ampliada en alta definición · Evidencia CCTV y YOLOv8n", width="large")
+def open_hd_photo_dialog(
+    headline: str,
+    subtitle: str,
+    frames: list[tuple[str, bytes, str]],
+    initial_index: int = 0,
+    compare_pair: tuple[tuple[str, bytes], tuple[str, bytes]] | None = None,
+) -> None:
+    """Open a large modal dialog displaying uncropped full-resolution CCTV/YOLO frames."""
+    st.markdown(f"**{headline}**")
+    if subtitle:
+        st.caption(subtitle)
+
+    valid_frames = [(lbl, buf, cap) for lbl, buf, cap in frames if buf]
+    if not valid_frames and compare_pair is None:
+        st.info("No hay imágenes en alta definición disponibles para este suceso.")
+        return
+
+    if 0 <= initial_index < len(valid_frames):
+        ordered = [valid_frames[initial_index]] + [
+            item for i, item in enumerate(valid_frames) if i != initial_index
+        ]
+    else:
+        ordered = valid_frames
+
+    if len(ordered) == 1 and compare_pair is None:
+        _lbl, img_bytes, cap = ordered[0]
+        st.image(img_bytes, caption=cap or None, width="stretch")
+        return
+
+    tab_specs: list[tuple[str, Any]] = []
+    for lbl, img_bytes, cap in ordered:
+        tab_specs.append((lbl, ("single", img_bytes, cap)))
+    if compare_pair is not None:
+        tab_specs.append(("Comparativa HD (t0 vs Ahora)", ("compare", compare_pair)))
+
+    tabs = st.tabs([name for name, _ in tab_specs])
+    for tab, (_, payload) in zip(tabs, tab_specs, strict=False):
+        with tab:
+            if payload[0] == "single":
+                _, img_bytes, cap = payload
+                st.image(img_bytes, caption=cap or None, width="stretch")
+            else:
+                (lbl_a, buf_a), (lbl_b, buf_b) = payload[1]
+                c1, c2 = st.columns(2, gap="medium")
+                with c1:
+                    st.image(buf_a, caption=lbl_a, width="stretch")
+                with c2:
+                    st.image(buf_b, caption=lbl_b, width="stretch")
 
 
 def explanation_chips_html(factors: list[dict[str, Any]] | None) -> str:
