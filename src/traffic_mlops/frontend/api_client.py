@@ -146,6 +146,7 @@ def fetch_and_score_live_incidences(max_pages: int = 15) -> tuple[pd.DataFrame, 
         batch_payload.append(api_item)
         display_rows.append(
             {
+                "incidence_id": inc_id,
                 "inc_key": f"{inc_id}_{idx}_{road_val}_{prov}",
                 "Fecha": str(item.get("startDate") or "")[:16],
                 "Provincia": prov,
@@ -229,6 +230,52 @@ def fetch_camera_analysis_by_id(camera_id: str) -> tuple[bool, Any]:
     return call_vision_api(f"/cameras/{camera_id}/analyze?include_images=true", timeout=20)
 
 
+@st.cache_data(ttl=180, show_spinner=False)
+def load_incidence_snapshot(incidence_id: str) -> dict[str, Any] | None:
+    """Return archived first-seen (t0) snapshot metadata for an incidence if captured."""
+    clean_id = str(incidence_id or "").strip()
+    if not clean_id:
+        return None
+    try:
+        with get_db_engine().connect() as conn:
+            row = (
+                conn.execute(
+                    text(
+                        """
+                        SELECT incidence_id, captured_at, camera_id, camera_name,
+                               distance_km, vehicle_count, cars, heavy_vehicles,
+                               traffic_label, light_label, visibility_label,
+                               original_s3_uri, annotated_s3_uri, road, province
+                        FROM dw.incidence_snapshots
+                        WHERE incidence_id = :id AND status = 'captured'
+                        """
+                    ),
+                    {"id": clean_id},
+                )
+                .mappings()
+                .first()
+            )
+        return dict(row) if row else None
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def download_s3_image_bytes(s3_uri: str | None) -> bytes | None:
+    """Read raw JPEG bytes from an s3://bucket/key URI in MinIO."""
+    if not s3_uri or not str(s3_uri).startswith("s3://"):
+        return None
+    without_scheme = str(s3_uri)[5:]
+    bucket, _, key = without_scheme.partition("/")
+    if not bucket or not key:
+        return None
+    try:
+        obj = get_s3_client().get_object(Bucket=bucket, Key=key)
+        return obj["Body"].read()
+    except Exception:
+        return None
+
+
 def load_monitoring_snapshot() -> dict[str, Any]:
     """Load warehouse counts, prediction latency stats, and drift runs from PostgreSQL."""
     with get_db_engine().connect() as conn:
@@ -244,7 +291,18 @@ def load_monitoring_snapshot() -> dict[str, Any]:
                 """
             )
         )
-        counts_df = pd.DataFrame([dict(r) for r in counts_res.mappings().all()])
+        counts_rows = [dict(r) for r in counts_res.mappings().all()]
+        try:
+            snap_count = int(
+                conn.execute(
+                    text("SELECT COUNT(*) FROM dw.incidence_snapshots WHERE status = 'captured'")
+                ).scalar()
+                or 0
+            )
+            counts_rows.append({"tabla": "dw.incidence_snapshots", "filas": snap_count})
+        except Exception:
+            pass
+        counts_df = pd.DataFrame(counts_rows)
 
         avg_lat = float(
             conn.execute(

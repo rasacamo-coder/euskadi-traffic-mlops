@@ -12,11 +12,13 @@ import streamlit as st
 
 from traffic_mlops.features.preprocessing import UNPLANNED_INCIDENCE_TYPES
 from traffic_mlops.frontend.api_client import (
+    download_s3_image_bytes,
     fetch_active_cameras,
     fetch_and_score_live_incidences,
     fetch_camera_analysis_by_id,
     fetch_incidence_explanation,
     fetch_nearest_camera_analysis,
+    load_incidence_snapshot,
 )
 from traffic_mlops.frontend.styles import (
     SEVERITY_COLORS,
@@ -78,10 +80,50 @@ def _pick_default_inc_key(geo: pd.DataFrame) -> str:
     return str(pool.iloc[0]["inc_key"])
 
 
-def _render_visual_inspector(row: pd.Series) -> None:
-    st.markdown("##### Verificación visual (API YOLO bajo demanda)")
-    override_cam_id = st.session_state.get("selected_cam_override")
+def _render_snapshot_panel(snapshot: dict[str, Any]) -> None:
+    cam_name = snapshot.get("camera_name") or snapshot.get("camera_id") or "Cámara CCTV"
+    dist_km = snapshot.get("distance_km")
+    captured_at = snapshot.get("captured_at")
+    ts_txt = str(captured_at)[:16].replace("T", " ") if captured_at else "-"
 
+    st.markdown(
+        f"""
+        <div class="section-card" style="padding:0.75rem 0.95rem;margin-bottom:0.55rem;">
+          <div style="font-weight:700;color:#0f172a;font-size:0.9rem;">{cam_name}</div>
+          <div style="color:#475569;font-size:0.8rem;margin-top:0.15rem;">
+            {snapshot.get("road", "-")} · {snapshot.get("province", "-")} ·
+            a <strong>{dist_km} km</strong> · Captura inicial t0: <strong>{ts_txt} UTC</strong>
+          </div>
+          <div style="color:#0f172a;font-size:0.82rem;margin-top:0.35rem;">
+            Tráfico visual: <strong>{snapshot.get("traffic_label") or "-"}</strong>
+            &nbsp;|&nbsp; Luz: {snapshot.get("light_label") or "-"}
+            &nbsp;|&nbsp; Visibilidad: {snapshot.get("visibility_label") or "-"}
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Vehículos (t0)", int(snapshot.get("vehicle_count") or 0))
+    m2.metric("Coches (t0)", int(snapshot.get("cars") or 0))
+    m3.metric("Pesados (t0)", int(snapshot.get("heavy_vehicles") or 0))
+
+    orig_bytes = download_s3_image_bytes(snapshot.get("original_s3_uri"))
+    yolo_bytes = download_s3_image_bytes(snapshot.get("annotated_s3_uri"))
+    if orig_bytes or yolo_bytes:
+        col_orig, col_yolo = st.columns(2)
+        with col_orig:
+            if orig_bytes:
+                st.caption("Captura original (t0)")
+                st.image(orig_bytes, width="stretch")
+        with col_yolo:
+            if yolo_bytes:
+                st.caption("Detecciones YOLOv8n (t0)")
+                st.image(yolo_bytes, width="stretch")
+
+
+def _render_live_camera_panel(row: pd.Series, override_cam_id: str | None) -> None:
     c_rad, c_btn = st.columns([1.4, 1])
     radius_km = c_rad.selectbox(
         "Radio de búsqueda CCTV",
@@ -92,6 +134,7 @@ def _render_visual_inspector(row: pd.Series) -> None:
     if c_btn.button("Refrescar foto", width="stretch"):
         fetch_nearest_camera_analysis.clear()
         fetch_camera_analysis_by_id.clear()
+        load_incidence_snapshot.clear()
 
     if override_cam_id:
         c_back, _ = st.columns([1.6, 1])
@@ -171,6 +214,28 @@ def _render_visual_inspector(row: pd.Series) -> None:
                 roi_txt = " (con enfoque ROI)" if yolo.get("roi_assisted") else ""
                 st.caption(f"Detecciones YOLOv8n{roi_txt}")
                 st.image(base64.b64decode(yolo_b64), width="stretch")
+
+
+def _render_visual_inspector(row: pd.Series) -> None:
+    st.markdown("##### Verificación visual (API YOLO)")
+    override_cam_id = st.session_state.get("selected_cam_override")
+
+    if override_cam_id:
+        _render_live_camera_panel(row, override_cam_id)
+        return
+
+    inc_id = str(row.get("incidence_id") or "")
+    snapshot = load_incidence_snapshot(inc_id)
+    if snapshot:
+        tab_t0, tab_live = st.tabs(["Captura inicial (t0)", "Cámara en directo"])
+        with tab_t0:
+            _render_snapshot_panel(snapshot)
+        with tab_live:
+            _render_live_camera_panel(row, None)
+    else:
+        _render_live_camera_panel(row, None)
+        if inc_id:
+            st.caption("Sin captura inicial t0 archivada en MinIO aún para esta incidencia.")
 
 
 def _build_map_figure(

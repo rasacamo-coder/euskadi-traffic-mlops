@@ -23,6 +23,8 @@ x-airflow-common: &airflow-common
     MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
     MLFLOW_S3_ENDPOINT_URL: ${MINIO_ENDPOINT:-http://minio:9000}
     API_BASE_URL: ${API_BASE_URL:-http://api:8000}
+    VISION_API_URL: ${VISION_API_URL:-http://vision-api:8001}
+    MINIO_BUCKET_SNAPSHOTS: ${MINIO_BUCKET_SNAPSHOTS:-cctv-snapshots}
     RELOAD_API_TOKEN: ${RELOAD_API_TOKEN:-}
     EUSKADI_TRAFFIC_API_URL: ${EUSKADI_TRAFFIC_API_URL:-https://api.euskadi.eus/traffic/v1.0}
     PYTHONPATH: /opt/airflow/project/src
@@ -95,6 +97,7 @@ services:
       MINIO_BUCKET_RAW: ${MINIO_BUCKET_RAW:-raw-traffic}
       MINIO_BUCKET_MLFLOW: ${MINIO_BUCKET_MLFLOW:-mlflow-artifacts}
       MINIO_BUCKET_EVIDENTLY: ${MINIO_BUCKET_EVIDENTLY:-evidently-reports}
+      MINIO_BUCKET_SNAPSHOTS: ${MINIO_BUCKET_SNAPSHOTS:-cctv-snapshots}
     entrypoint:
       - python
       - -c
@@ -124,6 +127,7 @@ services:
             "MINIO_BUCKET_RAW",
             "MINIO_BUCKET_MLFLOW",
             "MINIO_BUCKET_EVIDENTLY",
+            "MINIO_BUCKET_SNAPSHOTS",
         ):
             bucket = os.environ[env_key]
             try:
@@ -287,6 +291,7 @@ services:
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-minioadmin}
       AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
       MINIO_BUCKET_EVIDENTLY: ${MINIO_BUCKET_EVIDENTLY:-evidently-reports}
+      MINIO_BUCKET_SNAPSHOTS: ${MINIO_BUCKET_SNAPSHOTS:-cctv-snapshots}
       EUSKADI_TRAFFIC_API_URL: ${EUSKADI_TRAFFIC_API_URL:-https://api.euskadi.eus/traffic/v1.0}
       PUBLIC_MLFLOW_URL: ${PUBLIC_MLFLOW_URL:-http://localhost:5000}
       PUBLIC_AIRFLOW_URL: ${PUBLIC_AIRFLOW_URL:-http://localhost:8080}

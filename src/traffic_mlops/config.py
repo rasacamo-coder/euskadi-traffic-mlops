@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     minio_bucket_raw: str = "raw-traffic"
     minio_bucket_mlflow: str = "mlflow-artifacts"
     minio_bucket_evidently: str = "evidently-reports"
+    minio_bucket_snapshots: str = "cctv-snapshots"
 
     # MLflow
     mlflow_tracking_uri: str = "http://localhost:5000"

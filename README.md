@@ -17,7 +17,7 @@ Para resolverlo sin depender de heurísticas opacas, la plataforma combina tres 
 
 1. **Triaje probabilístico calibrado (`:8000`)**: clasifica el riesgo en `BAJA`, `MEDIA` y `ALTA` usando 18 variables estructurales/temporales + 6 variables meteorológicas horarias de Open-Meteo, sirviendo probabilidades e incertidumbre por caso.
 2. **Explicabilidad contrafactual (XAI)**: cada respuesta `POST /predict` calcula contribuciones locales en puntos porcentuales (`pp`) mediante oclusión vectorizada por grupos semánticos de variables, y `GET /model-info` expone la importancia global del `@champion` activo.
-3. **Inspección visual desacoplada (`:8001`)**: al seleccionar una incidencia o cámara en el mapa, el microservicio `services/vision_api` consulta la cámara CCTV activa más cercana y ejecuta **YOLOv8n ONNX en dos pasadas** (escena completa + ROI inferior de calzada) para verificar en directo vehículos, pesados y visibilidad sin acoplar librerías de visión al modelo tabular.
+3. **Inspección visual desacoplada y archivo `t0` (`:8001` + DAG `04`)**: al seleccionar una incidencia o cámara en el mapa, el microservicio `services/vision_api` consulta la cámara CCTV activa más cercana y ejecuta **YOLOv8n ONNX en dos pasadas** (escena completa + ROI inferior de calzada). Además, el DAG `04_capture_live_snapshots` (cada 10 minutos) detecta avisos imprevistos recién creados, archiva su fotografía inicial (`t0`) y detecciones YOLO en MinIO (`cctv-snapshots`, retención 30d) junto a los conteos en `dw.incidence_snapshots` para comparar en Streamlit **«Captura inicial (t0)» vs «Cámara en directo»**.
 
 ---
 
@@ -75,9 +75,9 @@ flowchart LR
 
 | Capa | Tecnología | Puerto | Rol en la plataforma |
 | :--- | :--- | :---: | :--- |
-| **Orquestación** | Apache Airflow 2.10 (`LocalExecutor`) | `8080` | 3 DAGs escalonados UTC: ingesta (`01:00`), *drift* (`02:00`) y entrenamiento (`03:00` dom.) |
+| **Orquestación** | Apache Airflow 2.10 (`LocalExecutor`) | `8080` | 4 DAGs UTC: ingesta (`01:00`), *drift* (`02:00`), train (`03:00` dom.) y *snapshots* `t0` (`*/10 * * * *`) |
 | **Infraestructura** | Docker Compose | — | 9 contenedores con *healthchecks* dedicados y volúmenes persistentes |
-| **Data Lake** | MinIO (S3) | `9000` / `9001` | Buckets `raw-traffic`, `mlflow-artifacts` y `evidently-reports` |
+| **Data Lake** | MinIO (S3) | `9000` / `9001` | Buckets `raw-traffic`, `mlflow-artifacts`, `evidently-reports` y `cctv-snapshots` (lifecycle 30d) |
 | **Data Warehouse** | PostgreSQL 16 (Multi-DB) | `5432` | Bases `traffic_dw` (`dw.*`, `monitoring.*`), `mlflow` y `airflow` |
 | **Entrenamiento** | `scikit-learn` + MLflow | `5000` | Validación temporal *Walk-Forward*, registro de artefactos y alias `@champion` |
 | **Serving Core** | FastAPI + Uvicorn | `8000` | Inferencia thread-safe con clima online, XAI contrafactual y recarga protegida por token |
@@ -124,8 +124,8 @@ Presenta el estado consolidado del almacén PostgreSQL (`131.697` incidencias hi
 
 ![Streamlit Inicio](docs/screenshots/01_streamlit_inicio.png)
 
-### 2. Mapa en Vivo: Cámaras en Capa Base, Halos de Severidad y Factores XAI
-Filtra por defecto el ruido de obras recurrentes o puertos, superpone incidencias con halo blanco sobre 248 cámaras CCTV en azul translúcido y muestra el desglose de probabilidades, factores clave XAI (`pp`) y fotogramas original/YOLOv8n lado a lado.
+### 2. Mapa en Vivo: Cámaras en Capa Base, Halos de Severidad, XAI y Captura Inicial (`t0`)
+Filtra por defecto el ruido de obras recurrentes o puertos, superpone incidencias con halo blanco sobre 248 cámaras CCTV en azul translúcido y muestra el desglose de probabilidades, factores clave XAI (`pp`) y pestañas **«Captura inicial (t0)» vs «Cámara en directo»** con fotogramas original y YOLOv8n lado a lado.
 
 ![Streamlit Mapa en Vivo y YOLO](docs/screenshots/02_streamlit_mapa_yolo.png)
 
@@ -216,7 +216,7 @@ La respuesta devuelve `predicted_severity`, `probabilities`, `confidence`, `late
 .\.venv\Scripts\ruff.exe format --check src tests airflow/dags services/vision_api
 .\.venv\Scripts\ruff.exe check src tests airflow/dags services/vision_api
 
-# Batería unitaria y de integración (22 tests)
+# Batería unitaria y de integración (23 tests)
 .\.venv\Scripts\pytest.exe -v --cov=traffic_mlops --cov-report=term-missing
 ```
 
@@ -224,7 +224,7 @@ La respuesta devuelve `predicted_severity`, `probabilities`, `confidence`, `late
 .
 ├── .github/workflows/          # CI (ruff, pytest, compose, builds) y CD (GHCR + smoke test)
 ├── .streamlit/                 # Tema editorial claro para Streamlit
-├── airflow/                    # Dockerfile y 3 DAGs escalonados (ingesta, entrenamiento, drift)
+├── airflow/                    # Dockerfile y 4 DAGs (ingesta, train, drift y snapshots t0 cada 10m)
 ├── docker/                     # Dockerfiles de api, frontend y mlflow
 ├── docs/                       # Benchmark multi-año y capturas + demo_showcase.gif
 ├── infra/                      # Init multi-DB PostgreSQL y provisioning de Grafana

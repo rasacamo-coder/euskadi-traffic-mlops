@@ -132,3 +132,34 @@ CREATE TABLE IF NOT EXISTS dw.weather_observations (
 
 CREATE INDEX IF NOT EXISTS idx_weather_obs_date_hour
     ON dw.weather_observations (obs_date, hour);
+
+-- ============================================================================
+-- First-Seen CCTV Visual Snapshots (t0 capture via Vision API YOLO)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS dw.incidence_snapshots (
+    incidence_id      TEXT PRIMARY KEY,
+    captured_at       TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    incidence_start   TIMESTAMP WITH TIME ZONE,
+    incidence_type    TEXT NOT NULL,
+    province          TEXT NOT NULL,
+    road              TEXT,
+    camera_id         TEXT,
+    camera_name       TEXT,
+    distance_km       DOUBLE PRECISION,
+    status            TEXT NOT NULL,
+    vehicle_count     INTEGER,
+    cars              INTEGER,
+    heavy_vehicles    INTEGER,
+    traffic_label     TEXT,
+    light_label       TEXT,
+    visibility_label  TEXT,
+    original_s3_uri   TEXT,
+    annotated_s3_uri  TEXT,
+    reason            TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_incidence_snapshots_captured_at
+    ON dw.incidence_snapshots (captured_at DESC);
+CREATE INDEX IF NOT EXISTS idx_incidence_snapshots_status
+    ON dw.incidence_snapshots (status);
