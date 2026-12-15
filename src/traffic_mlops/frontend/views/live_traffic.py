@@ -89,11 +89,19 @@ def _pick_default_inc_key(geo: pd.DataFrame) -> str:
     return str(pool.iloc[0]["inc_key"])
 
 
+def _format_madrid_ts(raw_ts: Any) -> str:
+    if raw_ts is None:
+        return "-"
+    ts = pd.to_datetime(raw_ts, errors="coerce", utc=True)
+    if pd.isna(ts):
+        return str(raw_ts)[:16].replace("T", " ")
+    return ts.tz_convert("Europe/Madrid").strftime("%Y-%m-%d %H:%M")
+
+
 def _render_snapshot_panel(snapshot: dict[str, Any]) -> None:
     cam_name = snapshot.get("camera_name") or snapshot.get("camera_id") or "Cámara CCTV"
     dist_km = snapshot.get("distance_km")
-    captured_at = snapshot.get("captured_at")
-    ts_txt = str(captured_at)[:16].replace("T", " ") if captured_at else "-"
+    ts_txt = _format_madrid_ts(snapshot.get("captured_at"))
 
     st.markdown(
         f"""
@@ -101,7 +109,8 @@ def _render_snapshot_panel(snapshot: dict[str, Any]) -> None:
           <div style="font-weight:700;color:#0f172a;font-size:0.9rem;">{cam_name}</div>
           <div style="color:#475569;font-size:0.8rem;margin-top:0.15rem;">
             {snapshot.get("road", "-")} · {snapshot.get("province", "-")} ·
-            a <strong>{dist_km} km</strong> · Captura inicial t0: <strong>{ts_txt} UTC</strong>
+            a <strong>{dist_km} km</strong> ·
+            Captura inicial t0: <strong>{ts_txt} (hora local)</strong>
           </div>
           <div style="color:#0f172a;font-size:0.82rem;margin-top:0.35rem;">
             Tráfico visual: <strong>{snapshot.get("traffic_label") or "-"}</strong>
@@ -344,7 +353,7 @@ def _build_map_figure(
 def render_live_traffic(model_info: dict[str, Any]) -> None:
     """Render live Open Data Euskadi map, camera pins, XAI inspector, and comparison table."""
     _ = model_info
-    df, err = fetch_and_score_live_incidences(max_pages=15)
+    df, err = fetch_and_score_live_incidences(max_pages=30)
     if err:
         st.error(err)
         return

@@ -261,7 +261,7 @@ class SnapshotCaptureService:
 
     def capture_new_incidences(
         self,
-        max_pages: int = 10,
+        max_pages: int = 30,
         max_km: float = 3.0,
         max_captures_per_run: int = 25,
         unplanned_only: bool = True,
@@ -477,7 +477,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Capture first-seen CCTV snapshots for new alerts."
     )
-    parser.add_argument("--max-pages", type=int, default=10)
+    parser.add_argument("--max-pages", type=int, default=30)
     parser.add_argument("--max-km", type=float, default=3.0)
     parser.add_argument("--max-captures", type=int, default=25)
     parser.add_argument("--include-all-types", action="store_true")

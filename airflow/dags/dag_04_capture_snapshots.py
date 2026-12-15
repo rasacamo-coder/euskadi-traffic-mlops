@@ -24,6 +24,13 @@ logger = logging.getLogger(__name__)
     max_active_runs=1,
     tags=["mlops", "vision", "snapshots", "open-data-euskadi"],
     params={
+        "max_pages": Param(
+            30,
+            type="integer",
+            minimum=1,
+            maximum=50,
+            description="Maximum daily pages fetched from Open Data Euskadi (20 records/page).",
+        ),
         "max_km": Param(
             3.0,
             type="number",
@@ -64,6 +71,7 @@ def capture_live_snapshots_dag() -> None:
 
         params = context["params"]
         summary = SnapshotCaptureService().capture_new_incidences(
+            max_pages=int(params.get("max_pages", 30)),
             max_km=float(params.get("max_km", 3.0)),
             max_captures_per_run=int(params.get("max_captures_per_run", 25)),
             unplanned_only=bool(params.get("unplanned_only", True)),

@@ -93,7 +93,7 @@ def get_s3_client():
 
 
 @st.cache_data(ttl=120, show_spinner=False)
-def fetch_and_score_live_incidences(max_pages: int = 15) -> tuple[pd.DataFrame, str | None]:
+def fetch_and_score_live_incidences(max_pages: int = 30) -> tuple[pd.DataFrame, str | None]:
     """Fetch today's Open Data Euskadi incidences and score them via FastAPI batch."""
     client = EuskadiTrafficClient()
     try:
@@ -310,8 +310,7 @@ def load_recent_snapshots(limit: int = 8) -> pd.DataFrame:
             res = conn.execute(
                 text(
                     """
-                    SELECT TO_CHAR(captured_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI')
-                               AS captura_utc,
+                    SELECT captured_at,
                            incidence_id AS id,
                            incidence_type AS tipo,
                            road AS carretera,
@@ -327,7 +326,14 @@ def load_recent_snapshots(limit: int = 8) -> pd.DataFrame:
                 ),
                 {"lim": int(limit)},
             )
-            return pd.DataFrame([dict(r) for r in res.mappings().all()])
+            df = pd.DataFrame([dict(r) for r in res.mappings().all()])
+        if df.empty:
+            return df
+        ts_local = pd.to_datetime(df["captured_at"], errors="coerce", utc=True).dt.tz_convert(
+            "Europe/Madrid"
+        )
+        df.insert(0, "captura_local", ts_local.dt.strftime("%Y-%m-%d %H:%M"))
+        return df.drop(columns=["captured_at"])
     except Exception:
         return pd.DataFrame()
 
