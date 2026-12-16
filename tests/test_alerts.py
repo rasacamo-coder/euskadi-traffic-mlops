@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 from traffic_mlops.config import Settings
@@ -37,8 +38,16 @@ def test_should_send_alert_option2_rules() -> None:
         alert_incidence_types="Accidente",
         alert_high_severity_congestions=True,
         alert_min_yolo_vehicles=6,
+        alert_require_image=True,
     )
-    assert should_send_alert({"incidence_type": "Accidente"}, cfg) == (True, "configured_type")
+    assert should_send_alert({"incidence_type": "Accidente", "status": "no_camera"}, cfg) == (
+        False,
+        "no_camera_image",
+    )
+    assert should_send_alert({"incidence_type": "Accidente", "status": "captured"}, cfg) == (
+        True,
+        "configured_type",
+    )
     assert should_send_alert(
         {
             "incidence_type": "Obras",
@@ -54,6 +63,7 @@ def test_should_send_alert_option2_rules() -> None:
             "incidence_type": "Obras",
             "official_severity": "BAJA",
             "predicted_severity": "ALTA",
+            "status": "captured",
         },
         cfg,
     ) == (True, "high_severity")
@@ -72,9 +82,19 @@ def test_should_send_alert_option2_rules() -> None:
             "incidence_type": "Puertos de montaña",
             "official_severity": "ALTA",
             "predicted_severity": "ALTA",
+            "status": "captured",
         },
         cfg,
     ) == (False, "filtered_type")
+
+    cfg_no_img_req = Settings(
+        telegram_bot_token="123:ABC",
+        telegram_chat_id="456",
+        alert_require_image=False,
+    )
+    assert should_send_alert(
+        {"incidence_type": "Accidente", "status": "no_camera"}, cfg_no_img_req
+    ) == (True, "configured_type")
 
 
 def test_format_alert_message_html_escaping_and_links() -> None:
@@ -96,6 +116,8 @@ def test_format_alert_message_html_escaping_and_links() -> None:
             "distance_km": 0.01,
             "vehicle_count": 8,
             "heavy_vehicles": 2,
+            "raw_start_date": "2026-12-15T11:47:00",
+            "captured_at": datetime(2026, 12, 15, 11, 21, tzinfo=UTC),
             "lat": 43.32123,
             "lon": -2.99456,
         },
@@ -103,6 +125,7 @@ def test_format_alert_message_html_escaping_and_links() -> None:
         html_mode=True,
     )
     assert "<b>[Euskadi Traffic MLOps] Congestión captada en cámara (Obras)</b>" in msg
+    assert "<b>Hora aviso:</b> 15/12/2026 11:47 · <b>Foto t0:</b> 15/12/2026 12:21" in msg
     assert "BI-637 &amp; A&lt;8&gt;" in msg
     assert "Obras &lt;túnel&gt;" in msg
     assert "Tráfico denso en calzada" in msg
@@ -128,9 +151,21 @@ def test_notifier_opt_in_and_filtering(monkeypatch) -> None:
     )
     notifier_on = AlertNotifier(cfg)
     skipped = notifier_on.notify_new_incidence(
-        {"incidence_type": "Obras", "road": "BI-626", "predicted_severity": "BAJA"}
+        {
+            "incidence_type": "Obras",
+            "road": "BI-626",
+            "predicted_severity": "BAJA",
+            "status": "captured",
+        },
+        yolo_jpeg_bytes=b"\xff\xd8\xff\xe0JPEG",
     )
     assert skipped == {"sent": False, "reason": "filtered_type"}
+
+    no_img_skipped = notifier_on.notify_new_incidence(
+        {"incidence_type": "Accidente", "road": "BI-637", "status": "captured"},
+        yolo_jpeg_bytes=None,
+    )
+    assert no_img_skipped == {"sent": False, "reason": "no_camera_image"}
 
     calls: list[dict] = []
 
@@ -189,9 +224,16 @@ def test_notifier_never_leaks_token_on_network_error(monkeypatch, caplog) -> Non
     monkeypatch.setattr(alerts_mod.requests, "post", _boom)
     with caplog.at_level(logging.WARNING):
         res = notifier.notify_new_incidence(
-            {"incidence_type": "Accidente", "road": "A-8", "province": "BIZKAIA"}
+            {
+                "incidence_type": "Accidente",
+                "road": "A-8",
+                "province": "BIZKAIA",
+                "status": "captured",
+            },
+            yolo_jpeg_bytes=b"\xff\xd8\xff\xe0JPEG",
         )
 
     assert res["sent"] is False
+    assert res["channels"] == []
     assert secret_token not in caplog.text
     assert all(secret_token not in err for err in res["errors"])

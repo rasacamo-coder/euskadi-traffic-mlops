@@ -176,8 +176,17 @@ def test_capture_high_impact_roadwork_and_option2_alert(monkeypatch) -> None:
             "province": "BIZKAIA",
             "road": "BI-637",
             "cityTown": "Leioa",
+            "startDate": "2026-12-15T11:30:00",
             "latitude": 43.321,
             "longitude": -2.994,
+        },
+        {
+            "incidenceId": "INC-ACC-NOCAM",
+            "incidenceType": "Accidente",
+            "province": "ARABA",
+            "road": "N-1",
+            "latitude": 42.84,
+            "longitude": -2.67,
         },
         {
             "incidenceId": "INC-OBRA-BAJA",
@@ -194,8 +203,12 @@ def test_capture_high_impact_roadwork_and_option2_alert(monkeypatch) -> None:
     traffic_client.fetch_incidences_by_date.return_value = sample_incidences
 
     def _fake_get(url, params=None, timeout=20):
+        lat = float(params["lat"])
         resp = MagicMock()
         resp.raise_for_status.return_value = None
+        if abs(lat - 42.84) < 0.01:
+            resp.json.return_value = {"found": False, "reason": "Sin camara a menos de 3.0 km"}
+            return resp
         resp.json.return_value = {
             "found": True,
             "camera_id": "303",
@@ -241,11 +254,14 @@ def test_capture_high_impact_roadwork_and_option2_alert(monkeypatch) -> None:
     )
     summary = service.capture_new_incidences(max_km=3.0, retention_days=30)
 
-    assert summary["eligible"] == 1  # Captures Amarillo Obras, skips Blanco Obras
+    assert summary["eligible"] == 2  # Amarillo Obras + Accidente; skips Blanco Obras
     assert summary["captured"] == 1
+    assert summary["no_camera"] == 1
     assert summary["notified"] == 1
     notifier.notify_new_incidence.assert_called_once()
     ctx_arg = notifier.notify_new_incidence.call_args[0][0]
     assert ctx_arg["incidence_id"] == "INC-OBRA-MEDIA"
     assert ctx_arg["vehicle_count"] == 9
     assert ctx_arg["official_severity"] == "MEDIA"
+    assert ctx_arg["raw_start_date"] == "2026-12-15T11:30:00"
+    assert ctx_arg["captured_at"] is not None

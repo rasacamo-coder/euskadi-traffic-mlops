@@ -427,9 +427,15 @@ class SnapshotCaptureService:
                     }
                     no_camera += 1
 
-                if alerts_enabled and item["incidence_type"] not in _ROUTINE_SNAPSHOT_EXCLUDED:
+                has_valid_image = row_entry.get("status") == "captured" and bool(yolo_bytes)
+                if (
+                    alerts_enabled
+                    and item["incidence_type"] not in _ROUTINE_SNAPSHOT_EXCLUDED
+                    and (not self.settings.alert_require_image or has_valid_image)
+                ):
                     alert_ctx = {
                         **row_entry,
+                        "raw_start_date": item.get("raw_start_date"),
                         "city_town": item.get("city_town"),
                         "cause": item.get("cause"),
                         "direction": item.get("direction"),

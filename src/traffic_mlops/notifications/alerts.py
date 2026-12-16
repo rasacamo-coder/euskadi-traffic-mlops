@@ -6,8 +6,10 @@ import html
 import json
 import logging
 import math
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from typing import Any
 from urllib.parse import quote
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 
@@ -21,6 +23,11 @@ _ALLOWED_WEBHOOK_PREFIXES = (
     "https://hooks.slack.com/services/",
 )
 _ROUTINE_EXCLUDED_TYPES = {"Puertos de montaña", "Vialidad invernal tramos"}
+
+try:
+    _MADRID_TZ: tzinfo = ZoneInfo("Europe/Madrid")
+except ZoneInfoNotFoundError:
+    _MADRID_TZ = timezone(timedelta(hours=1))
 
 
 def is_allowed_webhook_url(url: str | None) -> bool:
@@ -39,8 +46,39 @@ def redact_secrets(text: str, secrets: list[str]) -> str:
     return masked
 
 
+def _format_local_ts(raw_val: Any, *, assume_utc: bool = False) -> str | None:
+    """Format an ISO string or datetime in Europe/Madrid local wall-clock time."""
+    if raw_val is None or raw_val == "":
+        return None
+    if isinstance(raw_val, datetime):
+        dt = raw_val
+    else:
+        raw_str = str(raw_val).strip()
+        if not raw_str:
+            return None
+        if raw_str.endswith("Z"):
+            raw_str = f"{raw_str[:-1]}+00:00"
+        try:
+            dt = datetime.fromisoformat(raw_str)
+        except ValueError:
+            return raw_str[:16].replace("T", " ")
+
+    if dt.tzinfo is None:
+        if assume_utc:
+            dt = dt.replace(tzinfo=UTC).astimezone(_MADRID_TZ)
+    else:
+        dt = dt.astimezone(_MADRID_TZ)
+    return dt.strftime("%d/%m/%Y %H:%M")
+
+
 def should_send_alert(record: dict[str, Any], settings: Settings) -> tuple[bool, str]:
-    """Evaluate Option 2 alert policy: configured types plus high-severity or YOLO congestions."""
+    """Evaluate Option 2 alert policy: require captured image when enabled."""
+    if (
+        settings.alert_require_image
+        and str(record.get("status") or "").strip().lower() != "captured"
+    ):
+        return False, "no_camera_image"
+
     inc_type = str(record.get("incidence_type") or "").strip()
     if inc_type in settings.alert_incidence_type_set:
         return True, "configured_type"
@@ -107,6 +145,21 @@ def format_alert_message(
 
     lines = [f"<b>{_esc(header)}</b>" if html_mode else header]
     lines.append(_lbl("Vía", _esc(place)))
+
+    start_raw = (
+        record.get("raw_start_date") or record.get("start_date") or record.get("incidence_start")
+    )
+    start_txt = _format_local_ts(start_raw, assume_utc=False)
+    cap_txt = _format_local_ts(record.get("captured_at"), assume_utc=True)
+    if start_txt and cap_txt:
+        if html_mode:
+            lines.append(f"<b>Hora aviso:</b> {_esc(start_txt)} · <b>Foto t0:</b> {_esc(cap_txt)}")
+        else:
+            lines.append(f"Hora aviso: {start_txt} · Foto t0: {cap_txt}")
+    elif start_txt:
+        lines.append(_lbl("Hora aviso", _esc(start_txt)))
+    elif cap_txt:
+        lines.append(_lbl("Foto t0", _esc(cap_txt)))
 
     cause = str(record.get("cause") or "").strip()
     off_lvl = str(record.get("official_level") or "").strip()
@@ -199,16 +252,19 @@ class AlertNotifier:
         yolo_jpeg_bytes: bytes | None = None,
     ) -> dict[str, Any]:
         """Send an outbound notification for matching incidence rules without exposing secrets."""
-        allowed, reason = should_send_alert(record, self.settings)
-        if not allowed:
-            return {"sent": False, "reason": reason}
-
         if not self.has_telegram and not self.has_webhook:
             raw_wh = str(self.settings.alert_webhook_url or "").strip()
             if raw_wh and not is_allowed_webhook_url(raw_wh):
                 logger.warning("Rejected ALERT_WEBHOOK_URL outside Discord/Slack HTTPS allowlist.")
                 return {"sent": False, "reason": "disallowed_webhook_url"}
             return {"sent": False, "reason": "not_configured"}
+
+        allowed, reason = should_send_alert(record, self.settings)
+        if not allowed:
+            return {"sent": False, "reason": reason}
+
+        if self.settings.alert_require_image and not yolo_jpeg_bytes:
+            return {"sent": False, "reason": "no_camera_image"}
 
         tg_html = format_alert_message(
             record, frontend_url=self.settings.public_frontend_url, html_mode=True

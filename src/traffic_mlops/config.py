@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     alert_incidence_types: str = "Accidente"
     alert_high_severity_congestions: bool = True
     alert_min_yolo_vehicles: int = 6
+    alert_require_image: bool = True
 
     # Public browser URLs exposed in UI chips & alert links
     public_frontend_url: str = "http://localhost:8501"
